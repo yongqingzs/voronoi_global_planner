@@ -1,0 +1,6 @@
+<library path="voronoi_global_planner">
+  <class name="voronoi_global_planner::VoronoiPlanner"
+    type="voronoi_global_planner::VoronoiPlanner" base_class_type="nav2_core::GlobalPlanner">
+    <description>Voronoi field guided A* with swept polygon checks and safe straightening.</description>
+  </class>
+</library>

@@ -1,0 +1,492 @@
+// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+#include "voronoi_global_planner/path_processor.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+#include "nav2_core/planner_exceptions.hpp"
+#include "nav2_costmap_2d/cost_values.hpp"
+
+namespace voronoi_global_planner
+{
+namespace
+{
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kEpsilon = 1e-9;
+struct ShortcutTimeout {};
+double distance(Point a, Point b) {return std::hypot(b.x - a.x, b.y - a.y);}
+double heading(Point a, Point b) {return std::atan2(b.y - a.y, b.x - a.x);}
+double angleDiff(double a, double b) {return std::remainder(b - a, 2.0 * kPi);}
+Point interpolate(Point a, Point b, double t)
+{
+  return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)};
+}
+double cross(Point o, Point a, Point b)
+{
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+std::vector<Point> convexHull(std::vector<Point> points)
+{
+  std::sort(points.begin(), points.end(), [](Point a, Point b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+  });
+  points.erase(std::unique(points.begin(), points.end(), [](Point a, Point b) {
+    return distance(a, b) < kEpsilon;
+  }), points.end());
+  if (points.size() < 3) {throw std::invalid_argument("footprint needs three distinct vertices");}
+  std::vector<Point> hull(2 * points.size());
+  size_t k = 0;
+  for (const auto & p : points) {
+    while (k >= 2 && cross(hull[k - 2], hull[k - 1], p) <= 0.0) {--k;}
+    hull[k++] = p;
+  }
+  const size_t lower = k + 1;
+  for (size_t i = points.size() - 1; i > 0; --i) {
+    const auto & p = points[i - 1];
+    while (k >= lower && cross(hull[k - 2], hull[k - 1], p) <= 0.0) {--k;}
+    hull[k++] = p;
+  }
+  hull.resize(k - 1);
+  if (hull.size() < 3) {throw std::invalid_argument("footprint must have nonzero area");}
+  return hull;
+}
+
+// Separating-axis test against a cell rectangle. Covers the polygon interior
+// as well as its edges, including obstacles entirely enclosed by the footprint.
+bool intersectsCell(const std::vector<Point> & polygon,
+  double cx, double cy, double half_extent)
+{
+  for (size_t i = 0; i < polygon.size(); ++i) {
+    const auto & a = polygon[i];
+    const auto & b = polygon[(i + 1) % polygon.size()];
+    const double nx = -(b.y - a.y), ny = b.x - a.x;
+    double low = std::numeric_limits<double>::infinity();
+    double high = -low;
+    for (const auto & p : polygon) {
+      const double dot = nx * p.x + ny * p.y;
+      low = std::min(low, dot);
+      high = std::max(high, dot);
+    }
+    const double c = nx * cx + ny * cy;
+    const double r = half_extent * (std::abs(nx) + std::abs(ny));
+    if (high < c - r || low > c + r) {return false;}
+  }
+  return true;  // x/y separation is already excluded by the caller's bounding box.
+}
+}  // namespace
+
+void PathProcessingOptions::validate() const
+{
+  const auto & options = *this;
+  const std::vector<double> positive = {options.output_spacing, options.collision_check_step,
+    options.max_shortcut_length, options.shortcut_candidate_spacing, options.max_shortcut_time};
+  for (double value : positive) {
+    if (!std::isfinite(value) || value <= 0.0) {
+      throw std::invalid_argument("spacing, steps, shortcut length and time must be positive finite");
+    }
+  }
+  if (!std::isfinite(options.min_clearance) || options.min_clearance < 0.0 ||
+    !std::isfinite(options.corner_radius) || options.corner_radius < 0.0 ||
+    !std::isfinite(options.cost_travel_multiplier) || options.cost_travel_multiplier < 0.0 ||
+    !std::isfinite(options.max_cost_ratio) || options.max_cost_ratio < 1.0 ||
+    options.max_center_cost < 0 || options.max_center_cost > 252 ||
+    options.peak_cost_tolerance < 0 || options.peak_cost_tolerance > 252 ||
+    !std::isfinite(options.min_corner_angle) || !std::isfinite(options.max_corner_angle) ||
+    options.min_corner_angle <= 0.0 || options.min_corner_angle >= options.max_corner_angle ||
+    options.max_corner_angle >= kPi)
+  {
+    throw std::invalid_argument("invalid straightening cost, clearance or corner parameters");
+  }
+}
+
+PathProcessor::PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
+  std::function<bool()> cancel_checker)
+: map_(map), options_(options), cancel_checker_(std::move(cancel_checker))
+{
+  options.validate();
+  if (!std::isfinite(map.getResolution()) || map.getResolution() <= 0.0 ||
+    map.getSizeInCellsX() == 0 || map.getSizeInCellsY() == 0)
+  {
+    throw std::invalid_argument("costmap must be nonempty with positive resolution");
+  }
+  std::vector<Point> vertices;
+  for (const auto & p : footprint) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      throw std::invalid_argument("footprint coordinates must be finite");
+    }
+    vertices.push_back({p.x, p.y});
+    radius_ = std::max(radius_, std::hypot(p.x, p.y));
+  }
+  footprint_ = convexHull(vertices);
+  step_ = std::min(options.collision_check_step, map.getResolution() * 0.5);
+}
+
+void PathProcessor::checkCancel() const
+{
+  if (cancel_checker_ && cancel_checker_()) {
+    throw nav2_core::PlannerCancelled("Voronoi path processing canceled");
+  }
+}
+void PathProcessor::checkDeadline() const
+{
+  checkCancel();
+  if (std::chrono::steady_clock::now() >= deadline_) {throw ShortcutTimeout{};}
+}
+bool PathProcessor::blocked(unsigned char cost) const
+{
+  if (cost == nav2_costmap_2d::NO_INFORMATION) {return !options_.allow_unknown;}
+  return cost >= nav2_costmap_2d::LETHAL_OBSTACLE;
+}
+
+bool PathProcessor::validPose(Point p, double yaw) const
+{
+  checkCancel();
+  if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(yaw)) {return false;}
+  unsigned int mx, my;
+  if (!map_.worldToMap(p.x, p.y, mx, my)) {
+    last_failure_ = "center outside map"; return false;
+  }
+  const auto center_cost = map_.getCost(mx, my);
+  if (center_cost == nav2_costmap_2d::NO_INFORMATION) {
+    if (!options_.allow_unknown) {last_failure_ = "center in unknown cell"; return false;}
+  } else if (center_cost > options_.max_center_cost) {
+    last_failure_ = "center cost " + std::to_string(center_cost); return false;
+  }
+
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  const double resolution = map_.getResolution();
+  // Every point of the swept footprint is within step_/2 of a checked pose.
+  // Dilating occupied cells by that amount prevents gaps between samples.
+  const double margin = options_.min_clearance + step_ * 0.5 + 1e-8;
+  double xmin = std::numeric_limits<double>::infinity(), ymin = xmin;
+  double xmax = -xmin, ymax = -xmin;
+  std::vector<Point> polygon;
+  polygon.reserve(footprint_.size());
+  for (const auto & v : footprint_) {
+    Point q{p.x + c * v.x - s * v.y, p.y + s * v.x + c * v.y};
+    polygon.push_back(q);
+    xmin = std::min(xmin, q.x); xmax = std::max(xmax, q.x);
+    ymin = std::min(ymin, q.y); ymax = std::max(ymax, q.y);
+  }
+  const double ox = map_.getOriginX(), oy = map_.getOriginY();
+  if (xmin - margin < ox || ymin - margin < oy ||
+    xmax + margin >= ox + map_.getSizeInCellsX() * resolution ||
+    ymax + margin >= oy + map_.getSizeInCellsY() * resolution)
+  {
+    last_failure_ = "footprint/clearance outside map";
+    return false;
+  }
+  const int x0 = static_cast<int>(std::floor((xmin - margin - ox) / resolution));
+  const int y0 = static_cast<int>(std::floor((ymin - margin - oy) / resolution));
+  const int x1 = static_cast<int>(std::floor((xmax + margin - ox) / resolution));
+  const int y1 = static_cast<int>(std::floor((ymax + margin - oy) / resolution));
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      if (blocked(map_.getCost(x, y)) && intersectsCell(polygon,
+          ox + (x + 0.5) * resolution, oy + (y + 0.5) * resolution,
+          resolution * 0.5 + margin))
+      {
+        last_failure_ = "footprint overlaps blocked cell (" + std::to_string(x) + "," +
+          std::to_string(y) + ") cost=" + std::to_string(map_.getCost(x, y)) +
+          " at pose (" + std::to_string(p.x) + "," + std::to_string(p.y) +
+          ") yaw=" + std::to_string(yaw);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool PathProcessor::validRotation(Point p, double from, double to) const
+{
+  const double delta = angleDiff(from, to);
+  const size_t n = std::max<size_t>(1, std::ceil(std::abs(delta) * radius_ / step_));
+  for (size_t i = 0; i <= n; ++i) {
+    if (!validPose(p, from + delta * static_cast<double>(i) / n)) {return false;}
+  }
+  return true;
+}
+bool PathProcessor::validSegment(Point a, Point b) const
+{
+  const double yaw = heading(a, b);
+  const size_t n = std::max<size_t>(1, std::ceil(distance(a, b) / step_));
+  for (size_t i = 0; i <= n; ++i) {
+    if (!validPose(interpolate(a, b, static_cast<double>(i) / n), yaw)) {return false;}
+  }
+  return true;
+}
+bool PathProcessor::validPath(const std::vector<Point> & path,
+  double start_yaw, double final_yaw) const
+{
+  if (path.empty() || !validPose(path.front(), start_yaw)) {return false;}
+  double previous_yaw = start_yaw;
+  for (size_t i = 1; i < path.size(); ++i) {
+    if (distance(path[i - 1], path[i]) < kEpsilon) {continue;}
+    const double yaw = heading(path[i - 1], path[i]);
+    if (!validRotation(path[i - 1], previous_yaw, yaw) ||
+      !validSegment(path[i - 1], path[i]))
+    {
+      last_failure_ = "segment " + std::to_string(i) + ": " + last_failure_;
+      return false;
+    }
+    previous_yaw = yaw;
+  }
+  return validRotation(path.back(), previous_yaw, final_yaw);
+}
+
+PathProcessor::Metrics PathProcessor::segmentMetrics(Point a, Point b) const
+{
+  Metrics result;
+  const double length = distance(a, b);
+  unsigned int mx, my;
+  if (!map_.worldToMap(a.x, a.y, mx, my) || !map_.worldToMap(b.x, b.y, mx, my)) {
+    result.valid = false;
+    return result;
+  }
+  const double resolution = map_.getResolution();
+  const auto grid = [&](Point p) {
+      return Point{(p.x - map_.getOriginX()) / resolution,
+        (p.y - map_.getOriginY()) / resolution};
+    };
+  const Point start = grid(a), end = grid(b);
+  // Split at every grid boundary, rather than sampling at distances tied to
+  // the input waypoints. Even a very short crossing of a cell contributes to
+  // the peak; inserting collinear resampling points preserves the integral.
+  std::vector<double> crossings{0.0, 1.0};
+  const auto add_crossings = [&](double from, double to) {
+      if (from == to) {return;}
+      const double low = std::min(from, to), high = std::max(from, to);
+      for (double edge = std::floor(low) + 1.0; edge < high; edge += 1.0) {
+        checkCancel();
+        crossings.push_back((edge - from) / (to - from));
+      }
+    };
+  add_crossings(start.x, end.x);
+  add_crossings(start.y, end.y);
+  std::sort(crossings.begin(), crossings.end());
+  const auto cell_cost = [&](double t) {
+      checkCancel();
+      const Point p = interpolate(start, end, t);
+      const auto bounds = [](double value) {
+          const double nearest = std::round(value);
+          const double epsilon = 64.0 * std::numeric_limits<double>::epsilon() *
+            std::max(1.0, std::abs(value));
+          // Include both cells at an edge (all four at a corner). This also
+          // makes a waypoint exactly on a grid boundary independent of which
+          // side floating-point interpolation happens to round toward.
+          if (std::abs(value - nearest) <= epsilon) {
+            const int edge = static_cast<int>(nearest);
+            return std::pair<int, int>{edge - 1, edge};
+          }
+          const int cell = static_cast<int>(std::floor(value));
+          return std::pair<int, int>{cell, cell};
+        };
+      const auto xs = bounds(p.x), ys = bounds(p.y);
+      int peak = 0;
+      for (int y = ys.first; y <= ys.second; ++y) {
+        for (int x = xs.first; x <= xs.second; ++x) {
+          if (x < 0 || y < 0 || x >= static_cast<int>(map_.getSizeInCellsX()) ||
+            y >= static_cast<int>(map_.getSizeInCellsY())) {continue;}
+          const auto raw_cost = map_.getCost(x, y);
+          const int cost = raw_cost == nav2_costmap_2d::NO_INFORMATION &&
+            options_.allow_unknown ? 252 : raw_cost;
+          peak = std::max(peak, cost);
+          if (cost > options_.max_center_cost &&
+            !(raw_cost == nav2_costmap_2d::NO_INFORMATION && options_.allow_unknown))
+          {
+            result.valid = false;
+          }
+        }
+      }
+      result.peak = std::max(result.peak, peak);
+      return peak;
+    };
+  for (size_t i = 0; i < crossings.size(); ++i) {
+    cell_cost(crossings[i]);
+    if (i == 0 || crossings[i] == crossings[i - 1]) {continue;}
+    const double interval = crossings[i] - crossings[i - 1];
+    const int cost = cell_cost(0.5 * (crossings[i] + crossings[i - 1]));
+    result.cost += length * interval *
+      (1.0 + options_.cost_travel_multiplier * cost / 252.0);
+  }
+  return result;
+}
+PathProcessor::Metrics PathProcessor::metrics(const std::vector<Point> & path) const
+{
+  Metrics result;
+  if (path.size() == 1) {return segmentMetrics(path.front(), path.front());}
+  for (size_t i = 1; i < path.size(); ++i) {
+    const auto m = segmentMetrics(path[i - 1], path[i]);
+    result.cost += m.cost;
+    result.peak = std::max(result.peak, m.peak);
+    result.valid = result.valid && m.valid;
+  }
+  return result;
+}
+bool PathProcessor::acceptable(const Metrics & candidate, const Metrics & baseline) const
+{
+  return candidate.valid && candidate.peak <= baseline.peak + options_.peak_cost_tolerance &&
+         candidate.cost <= baseline.cost * options_.max_cost_ratio + kEpsilon;
+}
+
+std::vector<Point> PathProcessor::simplify(const std::vector<Point> & path,
+  double start_yaw, double final_yaw) const
+{
+  std::vector<double> prefix_cost(path.size(), 0.0), prefix_length(path.size(), 0.0);
+  std::vector<int> peaks(path.size(), 0);
+  for (size_t i = 1; i < path.size(); ++i) {
+    checkDeadline();
+    const auto m = segmentMetrics(path[i - 1], path[i]);
+    prefix_cost[i] = prefix_cost[i - 1] + m.cost;
+    prefix_length[i] = prefix_length[i - 1] + distance(path[i - 1], path[i]);
+    peaks[i] = m.peak;
+  }
+  std::vector<Point> output{path.front()};
+  size_t current = 0;
+  double incoming_yaw = start_yaw;
+  while (current + 1 < path.size()) {
+    checkDeadline();
+    size_t farthest = current + 1;
+    while (farthest + 1 < path.size() &&
+      prefix_length[farthest + 1] - prefix_length[current] <= options_.max_shortcut_length)
+    {
+      ++farthest;
+    }
+    size_t chosen = current + 1;
+    double last_candidate_length = std::numeric_limits<double>::infinity();
+    for (size_t candidate = farthest; candidate > current + 1; --candidate) {
+      checkDeadline();
+      if (last_candidate_length - prefix_length[candidate] < options_.shortcut_candidate_spacing) {
+        continue;
+      }
+      last_candidate_length = prefix_length[candidate];
+      Metrics baseline;
+      baseline.cost = prefix_cost[candidate] - prefix_cost[current];
+      baseline.peak = *std::max_element(peaks.begin() + current + 1, peaks.begin() + candidate + 1);
+      if (!acceptable(segmentMetrics(path[current], path[candidate]), baseline)) {continue;}
+      const double yaw = heading(path[current], path[candidate]);
+      const double outgoing = candidate + 1 < path.size() ?
+        heading(path[candidate], path[candidate + 1]) : final_yaw;
+      if (validSegment(path[current], path[candidate]) &&
+        validRotation(path[current], incoming_yaw, yaw) &&
+        validRotation(path[candidate], yaw, outgoing))
+      {
+        chosen = candidate;
+        break;
+      }
+    }
+    incoming_yaw = heading(path[current], path[chosen]);
+    output.push_back(path[chosen]);
+    current = chosen;
+  }
+  return output;
+}
+
+std::vector<Point> PathProcessor::roundCorners(const std::vector<Point> & path,
+  size_t & rounded) const
+{
+  if (path.size() < 3 || options_.corner_radius == 0.0) {return path;}
+  std::vector<Point> output{path.front()};
+  for (size_t i = 1; i + 1 < path.size(); ++i) {
+    checkDeadline();
+    const Point a = output.back(), b = path[i], c = path[i + 1];
+    const double in = heading(a, b), out = heading(b, c);
+    const double delta = angleDiff(in, out), turn = std::abs(delta);
+    if (turn < options_.min_corner_angle || turn > options_.max_corner_angle) {
+      output.push_back(b);
+      continue;
+    }
+    const double trim = std::min({options_.corner_radius * std::tan(turn * 0.5),
+        0.35 * distance(a, b), 0.35 * distance(b, c)});
+    const double radius = trim / std::tan(turn * 0.5);
+    const double sign = delta > 0.0 ? 1.0 : -1.0;
+    const Point entry{b.x - trim * std::cos(in), b.y - trim * std::sin(in)};
+    const Point center{entry.x - sign * radius * std::sin(in),
+      entry.y + sign * radius * std::cos(in)};
+    const double initial_angle = in - sign * kPi * 0.5;
+    const size_t n = std::max<size_t>(2, std::ceil(radius * turn / step_));
+    std::vector<Point> arc;
+    for (size_t j = 0; j <= n; ++j) {
+      const double angle = initial_angle + delta * static_cast<double>(j) / n;
+      arc.push_back({center.x + radius * std::cos(angle), center.y + radius * std::sin(angle)});
+    }
+    std::vector<Point> local{a};
+    local.insert(local.end(), arc.begin(), arc.end());
+    local.push_back(c);
+    if (acceptable(metrics(local), metrics({a, b, c})) && validPath(local, in, out)) {
+      output.insert(output.end(), arc.begin(), arc.end());
+      ++rounded;
+    } else {
+      output.push_back(b);  // Full final validation checks any retained in-place turn.
+    }
+  }
+  output.push_back(path.back());
+  return output;
+}
+
+std::vector<Point> PathProcessor::resample(const std::vector<Point> & points) const
+{
+  if (points.empty()) {return {};}
+  std::vector<Point> output{points.front()};
+  for (size_t i = 1; i < points.size(); ++i) {
+    checkCancel();
+    const double length = distance(points[i - 1], points[i]);
+    if (length < kEpsilon) {continue;}
+    const size_t n = std::max<size_t>(1, std::ceil(length / options_.output_spacing));
+    for (size_t j = 1; j <= n; ++j) {
+      output.push_back(j == n ? points[i] :
+        interpolate(points[i - 1], points[i], static_cast<double>(j) / n));
+    }
+  }
+  return output;
+}
+
+PathProcessingResult PathProcessor::process(const std::vector<Point> & input, double start_yaw, double final_yaw)
+{
+  checkCancel();
+  std::vector<Point> raw;
+  for (const auto & p : input) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      throw nav2_core::NoValidPathCouldBeFound("Input path contains nonfinite coordinates");
+    }
+    if (raw.empty() || distance(raw.back(), p) >= kEpsilon) {raw.push_back(p);}
+  }
+  if (raw.empty()) {throw nav2_core::NoValidPathCouldBeFound("Input path is empty");}
+  PathProcessingResult result;
+  deadline_ = std::chrono::steady_clock::now() +
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    std::chrono::duration<double>(options_.max_shortcut_time));
+  std::vector<Point> straight = raw;
+  std::vector<Point> rounded;
+  try {
+    straight = simplify(raw, start_yaw, final_yaw);
+    result.straight_waypoints = straight.size();
+    rounded = roundCorners(straight, result.rounded_corners);
+  } catch (const ShortcutTimeout &) {
+    result.shortcut_timed_out = true;
+    result.rounded_corners = 0;
+    rounded = straight;
+  }
+  if (result.straight_waypoints == 0) {result.straight_waypoints = straight.size();}
+  result.points = resample(rounded);
+  const auto baseline_cost = metrics(raw);
+  // Mandatory validation is never skipped when the shortcut time budget expires.
+  if (acceptable(metrics(result.points), baseline_cost) &&
+    validPath(result.points, start_yaw, final_yaw)) {return result;}
+  result.rounded_corners = 0;
+  result.points = resample(straight);
+  if (acceptable(metrics(result.points), baseline_cost) &&
+    validPath(result.points, start_yaw, final_yaw)) {return result;}
+  result.used_fallback = true;
+  result.points = resample(raw);
+  if (!validPath(result.points, start_yaw, final_yaw)) {
+    throw nav2_core::NoValidPathCouldBeFound(
+            "Neither straightened nor input path passes swept-footprint validation: " +
+            last_failure_);
+  }
+  return result;
+}
+}  // namespace voronoi_global_planner

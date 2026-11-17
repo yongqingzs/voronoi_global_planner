@@ -1,0 +1,47 @@
+// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+#include <memory>
+#include "gtest/gtest.h"
+#include "nav2_core/planner_exceptions.hpp"
+#include "pluginlib/class_loader.hpp"
+#include "voronoi_global_planner/voronoi_planner.hpp"
+
+TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
+{
+  int argc = 0; char ** argv = nullptr; rclcpp::init(argc, argv);
+  {
+    auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("voronoi_test_server");
+    auto map_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("voronoi_test_costmap");
+    map_ros->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
+    map_ros->set_parameter(rclcpp::Parameter("global_frame", "map"));
+    map_ros->set_parameter(rclcpp::Parameter("robot_radius", 0.1));
+    ASSERT_EQ(map_ros->on_configure(rclcpp_lifecycle::State{}), nav2_util::CallbackReturn::SUCCESS);
+    map_ros->getCostmap()->resizeMap(70, 50, 0.1, 0, 0);
+    map_ros->getCostmap()->resetMap(0, 0, 70, 50);
+    // No map-update thread or TF is needed: the plugin uses the supplied snapshot.
+    pluginlib::ClassLoader<nav2_core::GlobalPlanner> loader("nav2_core", "nav2_core::GlobalPlanner");
+    auto plugin = loader.createSharedInstance("voronoi_global_planner::VoronoiPlanner");
+    plugin->configure(node, "GridBased", nullptr, map_ros); plugin->activate();
+    geometry_msgs::msg::PoseStamped start, goal;
+    start.header.frame_id = goal.header.frame_id = "map";
+    start.pose.position.x = 1.05; start.pose.position.y = 1.55; start.pose.orientation.w = 1;
+    goal = start; goal.pose.position.x = 5.05;
+    auto path = plugin->createPlan(start, goal, [] {return false;});
+    ASSERT_FALSE(path.poses.empty()); EXPECT_EQ(path.header.frame_id, "map");
+    EXPECT_DOUBLE_EQ(path.poses.front().pose.position.x, 1.05);
+    EXPECT_DOUBLE_EQ(path.poses.back().pose.position.x, 5.05);
+    EXPECT_THROW(plugin->createPlan(start, goal, [] {return true;}), nav2_core::PlannerCancelled);
+    goal.header.frame_id = "odom";
+    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::PlannerTFError);
+    goal.header.frame_id = "map";
+    map_ros->getCostmap()->resizeMap(100, 80, 0.1, -2, -2);
+    map_ros->getCostmap()->resetMap(0, 0, 100, 80);
+    EXPECT_FALSE(plugin->createPlan(start, goal, {}).poses.empty());
+    plugin->deactivate(); plugin->cleanup();
+    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::PlannerException);
+    plugin->configure(node, "GridBased", nullptr, map_ros); plugin->activate();
+    EXPECT_FALSE(plugin->createPlan(start, goal, {}).poses.empty());
+    plugin->deactivate(); plugin->cleanup();
+    map_ros->on_cleanup(rclcpp_lifecycle::State{});
+  }
+  rclcpp::shutdown();
+}

@@ -1,0 +1,81 @@
+// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+#ifndef VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
+#define VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
+
+#include <functional>
+#include <vector>
+#include "voronoi_global_planner/path_processor.hpp"
+
+namespace voronoi_global_planner
+{
+using Check = std::function<void()>;
+
+// Exact separable Euclidean distance transform, including nearest-site labels.
+// Obstacle distances are between cell centers; clearance() is a conservative
+// lower bound on distance to occupied cell squares and the map boundary.
+class VoronoiField
+{
+public:
+  bool update(const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
+    const Check & check = {});
+  double obstacleDistance(size_t cell) const {return obstacle_distance_.at(cell);}
+  double skeletonDistance(size_t cell) const {return skeleton_distance_.at(cell);}
+  double clearance(size_t cell) const;
+  const std::vector<unsigned char> & skeleton() const {return skeleton_;}
+
+private:
+  unsigned int width_{0}, height_{0};
+  double resolution_{0.0}, origin_x_{0.0}, origin_y_{0.0};
+  std::vector<unsigned char> occupied_, skeleton_;
+  std::vector<double> obstacle_distance_, skeleton_distance_;
+};
+
+struct Options
+{
+  Options()
+  {
+    // The internal guidance map includes a medial-axis potential. Allow small
+    // lateral departures while rounding its discrete ridge; footprint safety
+    // and explicit clearance remain hard constraints.
+    straightening.peak_cost_tolerance = 30;
+  }
+  bool allow_unknown{false};
+  bool use_final_approach_orientation{false};
+  bool try_grid_path_first{true};
+  double tolerance{0.0};
+  double max_planning_time{5.0};
+  int max_iterations{1000000};
+  int max_on_approach_iterations{1000};
+  double cost_travel_multiplier{2.0};
+  double voronoi_weight{4.0};
+  double clearance_weight{2.0};
+  double preferred_clearance{0.8};
+  double influence_distance{2.0};
+  double turn_penalty{0.05};
+  PathProcessingOptions straightening;
+  void validate() const;
+};
+
+struct Result
+{
+  std::vector<Point> points;
+  double final_yaw{0.0};
+  size_t expanded{0}, distance_expanded{0}, raw_points{0}, rounded_corners{0};
+  bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false}, used_grid_candidate{false};
+};
+
+// One instance per plugin, protected by its lifecycle/plan mutex.
+class Planner
+{
+public:
+  Result plan(const nav2_costmap_2d::Costmap2D & map,
+    const std::vector<geometry_msgs::msg::Point> & footprint,
+    Point start, double start_yaw, Point goal, double goal_yaw,
+    const Options & options, std::function<bool()> cancel_checker = {});
+  const VoronoiField & field() const {return field_;}
+
+private:
+  VoronoiField field_;
+};
+}  // namespace voronoi_global_planner
+#endif
