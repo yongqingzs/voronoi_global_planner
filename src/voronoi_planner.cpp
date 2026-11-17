@@ -156,11 +156,12 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
     skeleton_pub_->publish(grid);
   }
   RCLCPP_INFO(node->get_logger(),
-    "%s: expanded=%zu distance_expanded=%zu raw=%zu output=%zu rounded=%zu rebuild=%s tolerance=%s fallback=%s grid_candidate=%s",
+    "%s: expanded=%zu distance_expanded=%zu raw=%zu output=%zu rounded=%zu rebuild=%s tolerance=%s fallback=%s grid_candidate=%s candidates=%zu start_connections=%zu goal_connections=%zu",
     name_.c_str(), result.expanded, result.distance_expanded,
     result.raw_points, result.points.size(), result.rounded_corners,
     result.field_rebuilt ? "true" : "false", result.used_tolerance ? "true" : "false",
-    result.used_fallback ? "true" : "false", result.used_grid_candidate ? "true" : "false");
+    result.used_fallback ? "true" : "false", result.used_grid_candidate ? "true" : "false",
+    result.grid_candidates, result.start_connections, result.goal_connections);
   return path;
 }
 }  // namespace voronoi_global_planner

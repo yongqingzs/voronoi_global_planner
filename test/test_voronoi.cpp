@@ -293,3 +293,66 @@ TEST(VoronoiPlanner, CancellationTimeoutAndInvalidOptionsDoNotReturnPartialPaths
   EXPECT_THROW(planner.plan(Costmap2D{}, rectangle(), {1, 1}, 0, {2, 1}, 0, options()),
     std::invalid_argument);
 }
+
+TEST(VoronoiPlanner, ExactEndpointsDoNotRequireDiagonalCellCenterSnaps)
+{
+  Costmap2D map(80, 40, 0.1, 0, 0);
+  for (unsigned x = 0; x < 80; ++x) {
+    for (unsigned y = 0; y < 40; ++y) {
+      if (y < 12 || y >= 19) {map.setCost(x, y, 254);}
+    }
+  }
+  const auto footprint = rectangle(0.495, 0.245);
+  Planner planner; auto o = options(); o.try_grid_path_first = false;
+  voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
+  const Point start{1.0, 1.5}, goal{6.0, 1.5};
+  ASSERT_TRUE(safety.validPose(start, 0));
+  // Both exact endpoints lie at cell corners. Snapping 7 cm diagonally
+  // requires a 45 degree rotation that this long rectangle cannot make.
+  ASSERT_FALSE(safety.validPath({start, {1.05, 1.55}}, 0, 0.7853981633974483));
+  const auto forward = planner.plan(map, footprint, start, 0, goal, 0, o);
+  EXPECT_DOUBLE_EQ(forward.points.front().x, start.x);
+  EXPECT_DOUBLE_EQ(forward.points.back().x, goal.x);
+  EXPECT_DOUBLE_EQ(forward.points.back().y, goal.y);
+  EXPECT_FALSE(forward.used_tolerance);
+  EXPECT_GT(forward.start_connections, 1u);
+  expectSafe(map, footprint, o, forward);
+  const auto reverse = planner.plan(map, footprint, goal, M_PI, start, M_PI, o);
+  EXPECT_DOUBLE_EQ(reverse.points.back().x, start.x);
+  expectSafe(map, footprint, o, reverse, M_PI);
+}
+
+TEST(VoronoiPlanner, EndpointConnectionsCannotJumpAcrossASealedWall)
+{
+  Costmap2D map(60, 40, 0.1, 0, 0);
+  for (unsigned y = 0; y < 40; ++y) {map.setCost(30, y, 254);}
+  Planner planner; auto o = options();
+  for (bool grid_first : {true, false}) {
+    o.try_grid_path_first = grid_first;
+    EXPECT_THROW(planner.plan(map, rectangle(), {2.65, 2.05}, 0,
+      {3.45, 2.05}, 0, o), nav2_core::NoValidPathCouldBeFound);
+  }
+}
+
+TEST(VoronoiPlanner, AlternativeCandidateAvoidsCheapDetourWithImpossibleEndpointTurns)
+{
+  Costmap2D map(100, 100, 0.1, 0, 0);
+  // A long narrow passage has expensive (but traversable) guidance costs.
+  // A cheaper road on its left connects through the bottom and a side door
+  // near the goal. Taking that road needs unsafe endpoint rotations.
+  for (unsigned y = 20; y < 86; ++y) {
+    map.setCost(40, y, 254); map.setCost(50, y, 254);
+    for (unsigned x = 41; x < 50; ++x) {map.setCost(x, y, 240);}
+  }
+  for (unsigned y = 77; y < 83; ++y) {map.setCost(40, y, 0);}
+  Planner planner; auto o = options();
+  o.cost_travel_multiplier = 10; o.voronoi_weight = 0; o.clearance_weight = 0;
+  const auto footprint = rectangle(0.495, 0.245);
+  const auto result = planner.plan(map, footprint, {4.55, 2.55}, M_PI_2,
+    {4.55, 8.05}, M_PI_2, o);
+  EXPECT_TRUE(result.used_grid_candidate);
+  EXPECT_GT(result.grid_candidates, 1u);
+  EXPECT_EQ(result.expanded, 0u);
+  for (const auto & p : result.points) {EXPECT_GT(p.x, 4.1); EXPECT_LT(p.x, 5.0);}
+  expectSafe(map, footprint, o, result, M_PI_2);
+}

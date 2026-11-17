@@ -9,6 +9,7 @@
 #include <limits>
 #include <queue>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include "nav2_core/planner_exceptions.hpp"
@@ -82,6 +83,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   }
   // Validate geometry before worldToMap (which assumes a valid resolution).
   Result result;
+  std::string candidate_failure;
   result.field_rebuilt = field_.update(map, o.allow_unknown, check);
   unsigned int sx, sy, gx, gy;
   if (!map.worldToMap(start.x, start.y, sx, sy)) {
@@ -115,8 +117,6 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       Point p;
       map.mapToWorld(cell % w, cell / w, p.x, p.y); return p;
     };
-  const Point first = center(start_cell);
-  const double first_yaw = distance(start, first) < kEpsilon ? start_yaw : heading(start, first);
   const auto traversable = [&](size_t cell) {
       const auto cost = map.getCharMap()[cell];
       return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
@@ -214,6 +214,43 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       }
       check(); return output;
     };
+  // Exact poses are virtual endpoints, rather than compulsory visits to their
+  // containing cell centers. A short diagonal snap can require a large rotation
+  // even when driving straight out of the pose is collision-free.
+  const double connection_radius = std::max({0.5, 2.0 * radius, 4.0 * map.getResolution()});
+  const auto nearby_cells = [&](Point p, unsigned int px, unsigned int py) {
+      std::vector<size_t> cells;
+      const int reach = static_cast<int>(std::ceil(connection_radius / map.getResolution()));
+      for (int y = std::max(0, int(py) - reach); y <= std::min(int(h) - 1, int(py) + reach); ++y) {
+        check();
+        for (int x = std::max(0, int(px) - reach); x <= std::min(int(w) - 1, int(px) + reach); ++x) {
+          const size_t cell = size_t(y) * w + x;
+          if (traversable(cell) && distance(p, center(cell)) <= connection_radius + kEpsilon) {
+            cells.push_back(cell);
+          }
+        }
+      }
+      return cells;
+    };
+  std::vector<size_t> start_connections, goal_connections;
+  const auto connect_endpoints = [&]() {
+      for (size_t cell : nearby_cells(start, sx, sy)) {
+        check();
+        const Point p = center(cell);
+        const double yaw = distance(start, p) < kEpsilon ? start_yaw : heading(start, p);
+        if (safety.validPath({start, p}, start_yaw, yaw)) {start_connections.push_back(cell);}
+      }
+      for (size_t cell : nearby_cells(goal, gx, gy)) {
+        check();
+        const Point p = center(cell);
+        const double yaw = distance(p, goal) < kEpsilon ? goal_yaw : heading(p, goal);
+        if (safety.validPath({p, goal}, yaw, o.use_final_approach_orientation ? yaw : goal_yaw)) {
+          goal_connections.push_back(cell);
+        }
+      }
+      result.start_connections = start_connections.size();
+      result.goal_connections = goal_connections.size();
+    };
   if (o.try_grid_path_first) {
     // A cell path can become feasible after shortcuts and fillets remove its
     // artificial 45-degree stair-step turns. It is only a candidate: both the
@@ -238,15 +275,85 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       }
     }
     try {
+      ++result.grid_candidates;
       auto output = finish(candidate, final);
       output.used_grid_candidate = true;
       return output;
-    } catch (const nav2_core::NoValidPathCouldBeFound &) {
+    } catch (const nav2_core::NoValidPathCouldBeFound & e) {
+      candidate_failure = e.what();
       check();  // Strict heading-aware search remains available below.
     }
-  }
-  if (!safety.validPath({start, first}, start_yaw, first_yaw)) {
-    throw nav2_core::NoValidPathCouldBeFound("Cannot connect start to its grid cell center");
+    connect_endpoints();
+    // Seed a second reverse search with approach-compatible goal connections.
+    // This can select a different corridor when the cheapest position-only
+    // route arrives at the goal from an orientation that cannot turn in place.
+    // A length-focused search supplies an alternative to the original soft-cost
+    // optimum. This only changes candidate generation; original cost metrics
+    // and swept-footprint validation still decide whether it can be returned.
+    for (double guidance_scale : {0.25, 0.5, 0.0, 1.0}) {
+      std::vector<double> costs(count, std::numeric_limits<double>::infinity());
+      std::vector<int> parent(count, -1);
+      std::vector<unsigned char> closed(count, 0), starts(count, 0);
+      std::priority_queue<Entry> queue;
+      for (size_t cell : start_connections) {starts[cell] = 1;}
+      for (size_t cell : goal_connections) {
+        costs[cell] = distance(center(cell), goal); parent[cell] = static_cast<int>(cell);
+        queue.push({costs[cell], costs[cell], cell});
+      }
+      std::vector<Point> attempted_starts;
+      while (!start_connections.empty() && !queue.empty() && attempted_starts.size() < 4) {
+        check();
+        const auto current = queue.top(); queue.pop();
+        const size_t cell = current.state;
+        if (closed[cell] || current.g != costs[cell]) {continue;}
+        closed[cell] = 1; ++result.distance_expanded;
+        const Point p = center(cell);
+        const bool distinct = std::all_of(attempted_starts.begin(), attempted_starts.end(),
+          [&](Point previous) {return distance(previous, p) >= 2.0 * map.getResolution();});
+        if (starts[cell] && distinct) {
+          attempted_starts.push_back(p);
+          std::vector<Point> alternative{start};
+          for (size_t next = cell; ; next = static_cast<size_t>(parent[next])) {
+            check(); alternative.push_back(center(next));
+            if (parent[next] == static_cast<int>(next)) {break;}
+          }
+          alternative.push_back(goal);
+          double final = goal_yaw;
+          if (o.use_final_approach_orientation) {
+            for (size_t i = alternative.size() - 1; i > 0; --i) {
+              if (distance(alternative[i - 1], goal) > kEpsilon) {
+                final = heading(alternative[i - 1], goal); break;
+              }
+            }
+          }
+          try {
+            ++result.grid_candidates;
+            auto output = finish(alternative, final);
+            output.used_grid_candidate = true;
+            return output;
+          } catch (const nav2_core::NoValidPathCouldBeFound & e) {
+            candidate_failure = e.what(); check();
+          }
+        }
+        const int x = cell % w, y = cell / w;
+        for (size_t dir = 0; dir < 8; ++dir) {
+          const int nx = x + kDx[dir], ny = y + kDy[dir];
+          if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
+          const size_t next = size_t(ny) * w + nx;
+          if (closed[next] || !traversable(next)) {continue;}
+          if (kDx[dir] && kDy[dir] &&
+            (!traversable(size_t(y) * w + nx) || !traversable(size_t(ny) * w + x))) {continue;}
+          const double candidate_cost = current.g + distance(p, center(next)) *
+            (1.0 + guidance_scale * ((travel[cell] + travel[next]) * 0.5 - 1.0));
+          if (candidate_cost < costs[next]) {
+            costs[next] = candidate_cost; parent[next] = static_cast<int>(cell);
+            queue.push({candidate_cost, candidate_cost, next});
+          }
+        }
+      }
+    }
+  } else {
+    connect_endpoints();
   }
   // Each directed translation and heading pair is checked at most once per
   // snapshot. This is particularly important for long polygons in tight turns.
@@ -284,6 +391,20 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     };
   std::unordered_map<size_t, Record> records;
   std::priority_queue<Entry> open;
+  // Long exact-goal connections bypass the old containing goal cell. Seed all
+  // possible terminal cells at zero to keep the lattice heuristic admissible.
+  std::fill(lower_bound.begin(), lower_bound.end(), std::numeric_limits<double>::infinity());
+  std::fill(settled.begin(), settled.end(), 0);
+  reverse_open = {};
+  for (size_t cell = 0; cell < count; ++cell) {
+    if ((cell & 4095u) == 0) {check();}
+    if (traversable(cell) && distance(center(cell), goal) <=
+      std::max(connection_radius, o.tolerance) + kEpsilon)
+    {
+      lower_bound[cell] = 0.0;
+      reverse_open.push({0.0, 0.0, cell});
+    }
+  }
   records.emplace(root, Record{0.0, root});
   open.push({heuristic(start_cell), 0.0, root});
   const size_t missing = std::numeric_limits<size_t>::max();
@@ -295,10 +416,10 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     const auto current = open.top(); open.pop();
     if (current.g != records.at(current.state).g) {continue;}
     const size_t cell = current.state == root ? start_cell : current.state / 8;
-    const double incoming = current.state == root ? first_yaw : (current.state % 8) * kPi / 4.0;
-    const Point a = center(cell);
+    const double incoming = current.state == root ? start_yaw : (current.state % 8) * kPi / 4.0;
+    const Point a = current.state == root ? start : center(cell);
     ++result.expanded;
-    if (cell == goal_cell) {
+    if (distance(a, goal) <= connection_radius + kEpsilon) {
       const double final = o.use_final_approach_orientation ?
         (distance(a, goal) < kEpsilon ? incoming : heading(a, goal)) : goal_yaw;
       if (safety.validPath({a, goal}, incoming, final)) {
@@ -316,7 +437,29 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       size_t(o.max_on_approach_iterations)) {break;}
     if (result.expanded >= size_t(o.max_iterations)) {
       if (best != missing) {break;}
-      throw nav2_core::NoValidPathCouldBeFound("Voronoi search iteration limit reached");
+      throw nav2_core::NoValidPathCouldBeFound("Voronoi search iteration limit reached; candidates=" +
+        std::to_string(result.grid_candidates) + " start_connections=" +
+        std::to_string(result.start_connections) + " goal_connections=" +
+        std::to_string(result.goal_connections) + "; " + candidate_failure);
+    }
+    if (current.state == root) {
+      // Multiple checked entries into the heading lattice; no cell-center snap.
+      for (size_t next : start_connections) {
+        check();
+        const Point b = center(next);
+        const double estimate = heuristic(next);
+        if (!std::isfinite(estimate)) {continue;}
+        for (size_t dir = 0; dir < 8; ++dir) {
+          const double outgoing = dir * kPi / 4.0;
+          if (!safety.validPath({start, b}, start_yaw, outgoing)) {continue;}
+          const size_t state = next * 8 + dir;
+          const double candidate = distance(start, b) * (travel[start_cell] + travel[next]) * 0.5 +
+            o.turn_penalty * std::abs(std::remainder(outgoing - start_yaw, 2.0 * kPi));
+          records.emplace(state, Record{candidate, root});
+          open.push({candidate + estimate, candidate, state});
+        }
+      }
+      continue;
     }
     const int x = cell % w, y = cell / w;
     for (size_t dir = 0; dir < 8; ++dir) {
@@ -340,20 +483,22 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     }
   }
   if (terminal == missing && best != missing) {
-    terminal = best; terminal_point = center(best == root ? start_cell : best / 8);
+    terminal = best; terminal_point = best == root ? start : center(best / 8);
     terminal_yaw = o.use_final_approach_orientation ?
-      (best == root ? first_yaw : (best % 8) * kPi / 4.0) : goal_yaw;
+      (best == root ? start_yaw : (best % 8) * kPi / 4.0) : goal_yaw;
     result.used_tolerance = true;
   }
   if (terminal == missing) {
-    throw nav2_core::NoValidPathCouldBeFound("No footprint-valid Voronoi-guided grid path");
+    throw nav2_core::NoValidPathCouldBeFound("No footprint-valid Voronoi-guided grid path; candidates=" +
+      std::to_string(result.grid_candidates) + " start_connections=" +
+      std::to_string(result.start_connections) + " goal_connections=" +
+      std::to_string(result.goal_connections) + "; " + candidate_failure);
   }
   std::vector<Point> raw;
   for (size_t state = terminal; ; state = records.at(state).parent) {
-    check(); raw.push_back(center(state == root ? start_cell : state / 8));
+    check(); raw.push_back(state == root ? start : center(state / 8));
     if (state == root) {break;}
   }
-  raw.push_back(start);
   std::reverse(raw.begin(), raw.end()); raw.push_back(terminal_point);
   return finish(raw, terminal_yaw);
 }

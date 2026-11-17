@@ -61,6 +61,7 @@ struct Result
   std::vector<Point> points;
   double final_yaw{0.0};
   size_t expanded{0}, distance_expanded{0}, raw_points{0}, rounded_corners{0};
+  size_t grid_candidates{0}, start_connections{0}, goal_connections{0};
   bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false}, used_grid_candidate{false};
 };
 
