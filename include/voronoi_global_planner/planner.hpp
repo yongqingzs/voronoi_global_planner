@@ -3,6 +3,9 @@
 #define VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 
 #include <functional>
+#include <cstdint>
+#include <optional>
+#include <queue>
 #include <vector>
 #include "voronoi_global_planner/path_processor.hpp"
 
@@ -22,12 +25,14 @@ public:
   double skeletonDistance(size_t cell) const {return skeleton_distance_.at(cell);}
   double clearance(size_t cell) const;
   const std::vector<unsigned char> & skeleton() const {return skeleton_;}
+  size_t revision() const {return revision_;}
 
 private:
   unsigned int width_{0}, height_{0};
   double resolution_{0.0}, origin_x_{0.0}, origin_y_{0.0};
   std::vector<unsigned char> occupied_, skeleton_;
   std::vector<double> obstacle_distance_, skeleton_distance_;
+  size_t revision_{0};
 };
 
 struct Options
@@ -62,7 +67,11 @@ struct Result
   double final_yaw{0.0};
   size_t expanded{0}, distance_expanded{0}, raw_points{0}, rounded_corners{0};
   size_t grid_candidates{0}, start_connections{0}, goal_connections{0};
+  size_t grid_expanded{0};
   bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false}, used_grid_candidate{false};
+  bool guidance_rebuilt{false};
+  double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, reverse_ms{0.0}, endpoints_ms{0.0},
+    collision_ms{0.0}, strict_ms{0.0}, postprocess_ms{0.0};
 };
 
 // One instance per plugin, protected by its lifecycle/plan mutex.
@@ -76,7 +85,33 @@ public:
   const VoronoiField & field() const {return field_;}
 
 private:
+  struct Entry
+  {
+    double f, g;
+    size_t state;
+    bool operator<(const Entry & other) const;
+  };
+  struct Queue : std::priority_queue<Entry>
+  {
+    void clear() {c.clear();}
+  };
+  struct CollisionCache
+  {
+    uint32_t rotation_known{0}, rotation_free{0};
+    uint16_t poses{0}, translations{0};
+  };
+  struct Workspace
+  {
+    size_t count{0};
+    std::optional<Options> guidance_options;
+    std::vector<unsigned char> raw_costs, guidance, reverse_state;
+    std::vector<double> travel, lower_bound;
+    std::vector<int> reverse_parent;
+    std::vector<CollisionCache> collision;
+    Queue reverse_open, open;
+  };
   VoronoiField field_;
+  Workspace workspace_;
 };
 }  // namespace voronoi_global_planner
 #endif

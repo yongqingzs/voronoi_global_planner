@@ -1,4 +1,5 @@
 // Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+#include <algorithm>
 #include <memory>
 #include "gtest/gtest.h"
 #include "nav2_core/planner_exceptions.hpp"
@@ -18,6 +19,15 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     map_ros->getCostmap()->resizeMap(70, 50, 0.1, 0, 0);
     map_ros->getCostmap()->resetMap(0, 0, 70, 50);
     // No map-update thread or TF is needed: the plugin uses the supplied snapshot.
+    node->declare_parameter("veto_test_parameter", false);
+    auto veto = node->add_on_set_parameters_callback(
+      [](const std::vector<rclcpp::Parameter> & parameters) {
+        rcl_interfaces::msg::SetParametersResult result;
+        result.successful = std::none_of(parameters.begin(), parameters.end(), [](const auto & p) {
+            return p.get_name() == "veto_test_parameter";
+          });
+        return result;
+      });
     pluginlib::ClassLoader<nav2_core::GlobalPlanner> loader("nav2_core", "nav2_core::GlobalPlanner");
     auto plugin = loader.createSharedInstance("voronoi_global_planner::VoronoiPlanner");
     plugin->configure(node, "GridBased", nullptr, map_ros); plugin->activate();
@@ -29,6 +39,17 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     ASSERT_FALSE(path.poses.empty()); EXPECT_EQ(path.header.frame_id, "map");
     EXPECT_DOUBLE_EQ(path.poses.front().pose.position.x, 1.05);
     EXPECT_DOUBLE_EQ(path.poses.back().pose.position.x, 5.05);
+    const std::string clearance = "GridBased.straightening.min_clearance";
+    EXPECT_FALSE(node->set_parameters_atomically(
+      {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("veto_test_parameter", true)}).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.voronoi_weight", -1.0)).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.allow_unknown", true)).successful);
+    EXPECT_FALSE(plugin->createPlan(start, goal, {}).poses.empty());
+    ASSERT_TRUE(node->set_parameters_atomically(
+      {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("GridBased.voronoi_weight", 5.0),
+        rclcpp::Parameter("GridBased.clearance_weight", 3.0)}).successful);
+    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::StartOccupied);
+    ASSERT_TRUE(node->set_parameter(rclcpp::Parameter(clearance, 0.0)).successful);
     EXPECT_THROW(plugin->createPlan(start, goal, [] {return true;}), nav2_core::PlannerCancelled);
     goal.header.frame_id = "odom";
     EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::PlannerTFError);

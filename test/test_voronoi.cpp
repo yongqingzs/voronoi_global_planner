@@ -110,6 +110,9 @@ TEST(VoronoiPlanner, OpenMapStraightensAndPreservesExactEndpoints)
   Planner planner; auto o = options();
   o.voronoi_weight = 0; o.clearance_weight = 0;
   const auto result = planner.plan(map, rectangle(), {-0.43, 0.17}, 0, {4.13, 0.17}, 0.4, o);
+  EXPECT_TRUE(result.used_grid_candidate);
+  EXPECT_GT(result.grid_expanded, 0u);
+  EXPECT_EQ(result.distance_expanded, 0u);
   EXPECT_DOUBLE_EQ(result.points.front().x, -0.43);
   EXPECT_DOUBLE_EQ(result.points.back().x, 4.13);
   EXPECT_DOUBLE_EQ(result.points.back().y, 0.17);
@@ -217,6 +220,7 @@ TEST(VoronoiPlanner, GoalToleranceReturnsOnlyAValidatedNearbyPose)
     nav2_core::GoalOccupied);
   o.tolerance = 0.5; o.max_on_approach_iterations = 100;
   const auto result = planner.plan(map, rectangle(), {1.05, 1.55}, 0, {3.55, 1.55}, 0, o);
+  EXPECT_GT(result.grid_expanded, 0u);
   EXPECT_TRUE(result.used_tolerance);
   EXPECT_LE(std::hypot(result.points.back().x - 3.55, result.points.back().y - 1.55), 0.5 + 1e-9);
   expectSafe(map, rectangle(), o, result);
@@ -292,6 +296,33 @@ TEST(VoronoiPlanner, CancellationTimeoutAndInvalidOptionsDoNotReturnPartialPaths
   EXPECT_THROW(o.validate(), std::invalid_argument);
   EXPECT_THROW(planner.plan(Costmap2D{}, rectangle(), {1, 1}, 0, {2, 1}, 0, options()),
     std::invalid_argument);
+}
+
+TEST(VoronoiPlanner, GuidanceCacheTracksSoftCostsOptionsAndCanceledBuilds)
+{
+  Costmap2D map(80, 50, 0.1, 0, 0);
+  Planner planner;
+  auto o = options();
+  const auto run = [&](std::function<bool()> cancel = {}) {
+      return planner.plan(map, rectangle(), {1, 1}, 0, {6, 3}, 0, o, cancel);
+    };
+  EXPECT_TRUE(run().guidance_rebuilt);
+  EXPECT_FALSE(run().guidance_rebuilt);
+  map.setCost(25, 20, 200);
+  const auto soft_cost = run();
+  EXPECT_FALSE(soft_cost.field_rebuilt);
+  EXPECT_TRUE(soft_cost.guidance_rebuilt);
+  EXPECT_FALSE(run().guidance_rebuilt);
+  o.voronoi_weight += 1.0;
+  EXPECT_TRUE(run().guidance_rebuilt);
+  EXPECT_FALSE(run().guidance_rebuilt);
+
+  // Cancel partway through recalculation, then retry on the same snapshot/options.
+  o.clearance_weight += 1.0;
+  int checks = 0;
+  EXPECT_THROW(run([&] {return ++checks == 54;}), nav2_core::PlannerCancelled);
+  EXPECT_TRUE(run().guidance_rebuilt);
+  EXPECT_FALSE(run().guidance_rebuilt);
 }
 
 TEST(VoronoiPlanner, ExactEndpointsDoNotRequireDiagonalCellCenterSnaps)

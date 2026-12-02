@@ -1,9 +1,12 @@
 // Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
 #include "voronoi_global_planner/voronoi_planner.hpp"
 
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include "nav2_core/planner_exceptions.hpp"
@@ -15,10 +18,10 @@ namespace
 {
 template<typename T>
 void read(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
-  const std::string & key, T & value)
+  const std::string & key, T & value, bool read_only = true)
 {
   rcl_interfaces::msg::ParameterDescriptor descriptor;
-  descriptor.read_only = true;
+  descriptor.read_only = read_only;
   if (!node->has_parameter(key)) {
     node->declare_parameter(key, rclcpp::ParameterValue(value), descriptor);
   }
@@ -30,6 +33,24 @@ void read(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
     value = static_cast<int>(v);
   } else {
     value = node->get_parameter(key).get_value<T>();
+  }
+}
+void applyTuning(const std::vector<rclcpp::Parameter> & parameters,
+  const std::string & prefix, Options & options)
+{
+  for (const auto & parameter : parameters) {
+    const auto & key = parameter.get_name();
+    if (key.compare(0, prefix.size(), prefix) != 0) {continue;}
+    const std::string_view suffix(key.data() + prefix.size(), key.size() - prefix.size());
+    if (suffix == "cost_travel_multiplier") {
+      options.cost_travel_multiplier = parameter.as_double();
+    } else if (suffix == "voronoi_weight") {
+      options.voronoi_weight = parameter.as_double();
+    } else if (suffix == "clearance_weight") {
+      options.clearance_weight = parameter.as_double();
+    } else if (suffix == "straightening.min_clearance") {
+      options.straightening.min_clearance = parameter.as_double();
+    }
   }
 }
 double yawOf(const geometry_msgs::msg::Quaternion & q)
@@ -50,25 +71,29 @@ void VoronoiPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & 
   const auto node = parent.lock();
   if (!node || !costmap_ros) {throw nav2_core::PlannerException("Planner dependencies expired");}
   node_ = parent; name_ = std::move(name); costmap_ros_ = std::move(costmap_ros);
-  options_ = Options{};
-  const auto get = [&](const std::string & key, auto & value) {read(node, name_ + "." + key, value);};
-  get("allow_unknown", options_.allow_unknown);
-  get("use_final_approach_orientation", options_.use_final_approach_orientation);
-  get("try_grid_path_first", options_.try_grid_path_first);
-  get("tolerance", options_.tolerance);
-  get("max_planning_time", options_.max_planning_time);
-  get("max_iterations", options_.max_iterations);
-  get("max_on_approach_iterations", options_.max_on_approach_iterations);
-  get("cost_travel_multiplier", options_.cost_travel_multiplier);
-  get("voronoi_weight", options_.voronoi_weight);
-  get("clearance_weight", options_.clearance_weight);
-  get("preferred_clearance", options_.preferred_clearance);
-  get("influence_distance", options_.influence_distance);
-  get("turn_penalty", options_.turn_penalty);
-  auto & s = options_.straightening;
+  auto runtime = std::make_shared<RuntimeOptions>();
+  auto & options = runtime->options;
+  const std::string prefix = name_ + ".";
+  const auto get = [&](const std::string & key, auto & value, bool read_only = true) {
+      read(node, prefix + key, value, read_only);
+    };
+  get("allow_unknown", options.allow_unknown);
+  get("use_final_approach_orientation", options.use_final_approach_orientation);
+  get("try_grid_path_first", options.try_grid_path_first);
+  get("tolerance", options.tolerance);
+  get("max_planning_time", options.max_planning_time);
+  get("max_iterations", options.max_iterations);
+  get("max_on_approach_iterations", options.max_on_approach_iterations);
+  get("cost_travel_multiplier", options.cost_travel_multiplier, false);
+  get("voronoi_weight", options.voronoi_weight, false);
+  get("clearance_weight", options.clearance_weight, false);
+  get("preferred_clearance", options.preferred_clearance);
+  get("influence_distance", options.influence_distance);
+  get("turn_penalty", options.turn_penalty);
+  auto & s = options.straightening;
   get("straightening.output_spacing", s.output_spacing);
   get("straightening.collision_check_step", s.collision_check_step);
-  get("straightening.min_clearance", s.min_clearance);
+  get("straightening.min_clearance", s.min_clearance, false);
   get("straightening.max_shortcut_length", s.max_shortcut_length);
   get("straightening.shortcut_candidate_spacing", s.shortcut_candidate_spacing);
   get("straightening.max_cost_ratio", s.max_cost_ratio);
@@ -78,7 +103,7 @@ void VoronoiPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & 
   get("straightening.min_corner_angle", s.min_corner_angle);
   get("straightening.max_corner_angle", s.max_corner_angle);
   get("straightening.max_shortcut_time", s.max_shortcut_time);
-  options_.validate();
+  options.validate();
   bool publish_voronoi = false;
   get("publish_voronoi", publish_voronoi);
   if (publish_voronoi) {
@@ -86,11 +111,33 @@ void VoronoiPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & 
       name_ + "/voronoi_grid", rclcpp::QoS(1).transient_local().reliable());
   }
   planner_ = std::make_unique<Planner>();
+  runtime_options_ = runtime;
+  validate_parameters_ = node->add_on_set_parameters_callback(
+    [runtime, prefix](const std::vector<rclcpp::Parameter> & parameters) {
+      std::lock_guard<std::mutex> lock(runtime->mutex);
+      auto proposed = runtime->options;
+      rcl_interfaces::msg::SetParametersResult result;
+      try {
+        applyTuning(parameters, prefix, proposed);
+        proposed.validate();
+        result.successful = true;
+      } catch (const std::exception & e) {
+        result.reason = e.what();
+      }
+      return result;
+    });
+  // A separate post-set callback commits only transactions accepted by the node.
+  commit_parameters_ = node->add_post_set_parameters_callback(
+    [runtime, prefix](const std::vector<rclcpp::Parameter> & parameters) {
+      std::lock_guard<std::mutex> lock(runtime->mutex);
+      applyTuning(parameters, prefix, runtime->options);
+    });
   RCLCPP_INFO(node->get_logger(), "%s: Voronoi field + footprint-aware A* configured", name_.c_str());
 }
 void VoronoiPlanner::activate()
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  published_revision_.reset();
   if (skeleton_pub_) {skeleton_pub_->on_activate();}
 }
 void VoronoiPlanner::deactivate()
@@ -101,6 +148,11 @@ void VoronoiPlanner::deactivate()
 void VoronoiPlanner::cleanup()
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  commit_parameters_.reset();
+  validate_parameters_.reset();
+  runtime_options_.reset();
+  published_revision_.reset();
+  snapshot_ = nav2_costmap_2d::Costmap2D{};
   skeleton_pub_.reset(); planner_.reset(); costmap_ros_.reset(); node_.reset();
 }
 
@@ -114,19 +166,37 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
   if (start.header.frame_id != frame || goal.header.frame_id != frame) {
     throw nav2_core::PlannerTFError("Voronoi start and goal must be in costmap frame " + frame);
   }
-  nav2_costmap_2d::Costmap2D snapshot;
+  Options options;
+  {
+    std::lock_guard<std::mutex> options_lock(runtime_options_->mutex);
+    options = runtime_options_->options;
+  }
+  auto & snapshot = snapshot_;
+  using Clock = std::chrono::steady_clock;
+  double snapshot_ms;
   std::vector<geometry_msgs::msg::Point> footprint;
   {
     auto * map = costmap_ros_->getCostmap();
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> map_lock(*map->getMutex());
-    snapshot = *map;
+    const auto locked = Clock::now();
+    const auto w = map->getSizeInCellsX(), h = map->getSizeInCellsY();
+    if (w != snapshot.getSizeInCellsX() || h != snapshot.getSizeInCellsY() ||
+      map->getResolution() != snapshot.getResolution() ||
+      map->getOriginX() != snapshot.getOriginX() || map->getOriginY() != snapshot.getOriginY())
+    {
+      snapshot.resizeMap(w, h, map->getResolution(), map->getOriginX(), map->getOriginY());
+    }
+    if (w && h) {
+      std::memcpy(snapshot.getCharMap(), map->getCharMap(), size_t(w) * h);
+    }
     footprint = costmap_ros_->getRobotFootprint();
+    snapshot_ms = std::chrono::duration<double, std::milli>(Clock::now() - locked).count();
   }
   Result result;
   try {
     result = planner_->plan(snapshot, footprint,
       {start.pose.position.x, start.pose.position.y}, yawOf(start.pose.orientation),
-      {goal.pose.position.x, goal.pose.position.y}, yawOf(goal.pose.orientation), options_, cancel_checker);
+      {goal.pose.position.x, goal.pose.position.y}, yawOf(goal.pose.orientation), options, cancel_checker);
   } catch (const std::invalid_argument & e) {
     throw nav2_core::PlannerException(e.what());
   }
@@ -143,25 +213,33 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
     pose.pose.orientation.z = std::sin(yaw * 0.5); pose.pose.orientation.w = std::cos(yaw * 0.5);
     path.poses.push_back(pose);
   }
-  if (skeleton_pub_ && skeleton_pub_->is_activated()) {
+  const auto & field = planner_->field();
+  if (skeleton_pub_ && skeleton_pub_->is_activated() && published_revision_ != field.revision()) {
     nav_msgs::msg::OccupancyGrid grid;
     grid.header = path.header; grid.info.map_load_time = path.header.stamp;
     grid.info.width = snapshot.getSizeInCellsX(); grid.info.height = snapshot.getSizeInCellsY();
     grid.info.resolution = snapshot.getResolution();
     grid.info.origin.position.x = snapshot.getOriginX();
     grid.info.origin.position.y = snapshot.getOriginY(); grid.info.origin.orientation.w = 1.0;
-    const auto & skeleton = planner_->field().skeleton();
+    const auto & skeleton = field.skeleton();
     grid.data.resize(skeleton.size());
     for (size_t i = 0; i < skeleton.size(); ++i) {grid.data[i] = skeleton[i] ? 100 : 0;}
     skeleton_pub_->publish(grid);
+    published_revision_ = field.revision();
   }
   RCLCPP_INFO(node->get_logger(),
-    "%s: expanded=%zu distance_expanded=%zu raw=%zu output=%zu rounded=%zu rebuild=%s tolerance=%s fallback=%s grid_candidate=%s candidates=%zu start_connections=%zu goal_connections=%zu",
+    "%s: expanded=%zu distance_expanded=%zu raw=%zu output=%zu rounded=%zu rebuild=%s tolerance=%s fallback=%s grid_candidate=%s candidates=%zu start_connections=%zu goal_connections=%zu "
+    "guidance_rebuild=%s snapshot_ms=%.3f field_ms=%.3f guidance_ms=%.3f reverse_ms=%.3f "
+    "endpoints_ms=%.3f strict_ms=%.3f postprocess_ms=%.3f collision_ms=%.3f "
+    "grid_expanded=%zu grid_search_ms=%.3f",
     name_.c_str(), result.expanded, result.distance_expanded,
     result.raw_points, result.points.size(), result.rounded_corners,
     result.field_rebuilt ? "true" : "false", result.used_tolerance ? "true" : "false",
     result.used_fallback ? "true" : "false", result.used_grid_candidate ? "true" : "false",
-    result.grid_candidates, result.start_connections, result.goal_connections);
+    result.grid_candidates, result.start_connections, result.goal_connections,
+    result.guidance_rebuilt ? "true" : "false", snapshot_ms, result.field_ms, result.guidance_ms,
+    result.reverse_ms, result.endpoints_ms, result.strict_ms, result.postprocess_ms,
+    result.collision_ms, result.grid_expanded, result.grid_search_ms);
   return path;
 }
 }  // namespace voronoi_global_planner

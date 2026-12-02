@@ -104,7 +104,7 @@ void PathProcessingOptions::validate() const
 PathProcessor::PathProcessor(const nav2_costmap_2d::Costmap2D & map,
   const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
   std::function<bool()> cancel_checker)
-: map_(map), options_(options), cancel_checker_(std::move(cancel_checker))
+: map_(map), center_costs_(nullptr), options_(options), cancel_checker_(std::move(cancel_checker))
 {
   options.validate();
   if (!std::isfinite(map.getResolution()) || map.getResolution() <= 0.0 ||
@@ -135,6 +135,17 @@ void PathProcessor::checkDeadline() const
   checkCancel();
   if (std::chrono::steady_clock::now() >= deadline_) {throw ShortcutTimeout{};}
 }
+PathProcessor::PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
+  std::function<bool()> cancel_checker, const std::vector<unsigned char> & center_costs)
+: PathProcessor(map, footprint, options, std::move(cancel_checker))
+{
+  if (center_costs.size() != size_t(map.getSizeInCellsX()) * map.getSizeInCellsY()) {
+    throw std::invalid_argument("Guidance costs do not match costmap dimensions");
+  }
+  center_costs_ = center_costs.data();
+}
+
 bool PathProcessor::blocked(unsigned char cost) const
 {
   if (cost == nav2_costmap_2d::NO_INFORMATION) {return !options_.allow_unknown;}
@@ -149,7 +160,8 @@ bool PathProcessor::validPose(Point p, double yaw) const
   if (!map_.worldToMap(p.x, p.y, mx, my)) {
     last_failure_ = "center outside map"; return false;
   }
-  const auto center_cost = map_.getCost(mx, my);
+  const auto center_cost = center_costs_ ? center_costs_[map_.getIndex(mx, my)] :
+    map_.getCost(mx, my);
   if (center_cost == nav2_costmap_2d::NO_INFORMATION) {
     if (!options_.allow_unknown) {last_failure_ = "center in unknown cell"; return false;}
   } else if (center_cost > options_.max_center_cost) {
@@ -290,7 +302,8 @@ PathProcessor::Metrics PathProcessor::segmentMetrics(Point a, Point b) const
         for (int x = xs.first; x <= xs.second; ++x) {
           if (x < 0 || y < 0 || x >= static_cast<int>(map_.getSizeInCellsX()) ||
             y >= static_cast<int>(map_.getSizeInCellsY())) {continue;}
-          const auto raw_cost = map_.getCost(x, y);
+          const auto raw_cost = center_costs_ ? center_costs_[map_.getIndex(x, y)] :
+            map_.getCost(x, y);
           const int cost = raw_cost == nav2_costmap_2d::NO_INFORMATION &&
             options_.allow_unknown ? 252 : raw_cost;
           peak = std::max(peak, cost);

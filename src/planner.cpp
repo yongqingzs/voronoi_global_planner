@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -21,23 +20,32 @@ namespace
 {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kEpsilon = 1e-9;
+constexpr double kInfinity = std::numeric_limits<double>::infinity();
 constexpr std::array<int, 8> kDx{{1, 1, 0, -1, -1, -1, 0, 1}};
 constexpr std::array<int, 8> kDy{{0, 1, 1, 1, 0, -1, -1, -1}};
 double distance(Point a, Point b) {return std::hypot(a.x - b.x, a.y - b.y);}
 double heading(Point a, Point b) {return std::atan2(b.y - a.y, b.x - a.x);}
 struct Record {double g; size_t parent;};
-struct Entry
+using Clock = std::chrono::steady_clock;
+double elapsedMs(Clock::time_point start)
 {
-  double f, g;
-  size_t state;
-  bool operator<(const Entry & b) const
-  {
-    if (f != b.f) {return f > b.f;}
-    if (g != b.g) {return g < b.g;}
-    return state > b.state;
-  }
+  return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+struct Timer
+{
+  double & elapsed;
+  Clock::time_point start{Clock::now()};
+  ~Timer() {elapsed += elapsedMs(start);}
 };
+enum ReverseState : unsigned char {Unvisited, Queued, Settled};
 }  // namespace
+
+bool Planner::Entry::operator<(const Entry & other) const
+{
+  if (f != other.f) {return f > other.f;}
+  if (g != other.g) {return g < other.g;}
+  return state > other.state;
+}
 
 void Options::validate() const
 {
@@ -84,7 +92,19 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // Validate geometry before worldToMap (which assumes a valid resolution).
   Result result;
   std::string candidate_failure;
-  result.field_rebuilt = field_.update(map, o.allow_unknown, check);
+  const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
+  const size_t count = size_t(w) * h, root = count * 8;
+  // Bound retained storage when switching between large and small maps.
+  auto & work = workspace_;
+  if (work.count != count) {
+    work = Workspace{};
+    work.count = count;
+  }
+  {
+    const Timer timer{result.field_ms};
+    result.field_rebuilt = field_.update(map, o.allow_unknown, check);
+    if (result.field_rebuilt) {work.guidance_options.reset();}
+  }
   unsigned int sx, sy, gx, gy;
   if (!map.worldToMap(start.x, start.y, sx, sy)) {
     throw nav2_core::StartOutsideMapBounds("Voronoi start is outside the costmap");
@@ -110,15 +130,14 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     result.raw_points = 1; check(); return result;
   }
 
-  const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
-  const size_t count = size_t(w) * h, root = count * 8;
   const size_t start_cell = size_t(sy) * w + sx, goal_cell = size_t(gy) * w + gx;
   const auto center = [&](size_t cell) {
       Point p;
       map.mapToWorld(cell % w, cell / w, p.x, p.y); return p;
     };
+  const auto * costs = map.getCharMap();
   const auto traversable = [&](size_t cell) {
-      const auto cost = map.getCharMap()[cell];
+      const auto cost = costs[cell];
       return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
              cost <= safety_options.max_center_cost;
     };
@@ -126,25 +145,44 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // A smooth medial-axis potential, with bounded influence in open areas.
   // Store the same field as costs for postprocessing so shortcuts retain the
   // corridor preference even on maps without an InflationLayer.
-  nav2_costmap_2d::Costmap2D guidance(map);
   const double total_weight = o.cost_travel_multiplier + o.voronoi_weight + o.clearance_weight;
-  std::vector<double> travel(count, 1.0);
-  for (size_t i = 0; i < count; ++i) {
-    if ((i & 1023u) == 0) {check();}
-    const auto cost = map.getCharMap()[i];
-    if (!traversable(i)) {continue;}
-    const double clearance = field_.clearance(i), to_axis = field_.skeletonDistance(i);
-    const double envelope = std::pow(std::max(0.0, 1.0 - clearance / o.influence_distance), 2);
-    const double axis = std::isfinite(to_axis) ?
-      to_axis / std::max(kEpsilon, clearance + to_axis) : 0.0;
-    const double proximity = std::pow(std::max(0.0, 1.0 - clearance / o.preferred_clearance), 2);
-    const double normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0 : cost / 252.0;
-    const double penalty = o.cost_travel_multiplier * normalized +
-      o.voronoi_weight * axis * envelope + o.clearance_weight * proximity;
-    travel[i] += penalty;
-    if (cost != nav2_costmap_2d::NO_INFORMATION && total_weight > 0.0) {
-      guidance.getCharMap()[i] = static_cast<unsigned char>(std::clamp(
-          std::lround(252.0 * penalty / total_weight), 0l, long(safety_options.max_center_cost)));
+  auto & travel = work.travel;
+  auto & guidance = work.guidance;
+  {
+    const Timer timer{result.guidance_ms};
+    const auto & cached = work.guidance_options;
+    if (!cached || cached->allow_unknown != o.allow_unknown ||
+      cached->straightening.max_center_cost != safety_options.max_center_cost ||
+      cached->cost_travel_multiplier != o.cost_travel_multiplier ||
+      cached->voronoi_weight != o.voronoi_weight || cached->clearance_weight != o.clearance_weight ||
+      cached->influence_distance != o.influence_distance ||
+      cached->preferred_clearance != o.preferred_clearance ||
+      !std::equal(work.raw_costs.begin(), work.raw_costs.end(), costs))
+    {
+      work.guidance_options.reset();  // A canceled build cannot be reused.
+      work.raw_costs.assign(costs, costs + count);
+      guidance.assign(costs, costs + count);
+      travel.assign(count, 1.0);
+      for (size_t i = 0; i < count; ++i) {
+        if ((i & 1023u) == 0) {check();}
+        const auto cost = costs[i];
+        if (!traversable(i)) {continue;}
+        const double clearance = field_.clearance(i), to_axis = field_.skeletonDistance(i);
+        const double envelope = std::pow(std::max(0.0, 1.0 - clearance / o.influence_distance), 2);
+        const double axis = std::isfinite(to_axis) ?
+          to_axis / std::max(kEpsilon, clearance + to_axis) : 0.0;
+        const double proximity = std::pow(std::max(0.0, 1.0 - clearance / o.preferred_clearance), 2);
+        const double normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0 : cost / 252.0;
+        const double penalty = o.cost_travel_multiplier * normalized +
+          o.voronoi_weight * axis * envelope + o.clearance_weight * proximity;
+        travel[i] += penalty;
+        if (cost != nav2_costmap_2d::NO_INFORMATION && total_weight > 0.0) {
+          guidance[i] = static_cast<unsigned char>(std::clamp(
+              std::lround(252.0 * penalty / total_weight), 0l, long(safety_options.max_center_cost)));
+        }
+      }
+      work.guidance_options = o;
+      result.guidance_rebuilt = true;
     }
   }
   double radius = 0.0;
@@ -154,65 +192,174 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // Lazy reverse Dijkstra gives a cost/obstacle-aware lower bound. Ignoring
   // footprint orientation and turn penalties keeps it admissible. Once the
   // start is settled, most useful forward successors already have exact bounds.
-  std::vector<double> lower_bound(count, std::numeric_limits<double>::infinity());
-  std::vector<int> reverse_parent(count, -1);
-  std::vector<unsigned char> settled(count, 0);
-  std::priority_queue<Entry> reverse_open;
-  for (size_t cell = 0; cell < count; ++cell) {
-    if ((cell & 4095u) == 0) {check();}
-    if (traversable(cell) && (cell == goal_cell ||
-      (o.tolerance > 0.0 && distance(center(cell), goal) <= o.tolerance + kEpsilon)))
-    {
-      lower_bound[cell] = 0.0; reverse_parent[cell] = static_cast<int>(cell);
-      reverse_open.push({0.0, 0.0, cell});
-    }
-  }
+  auto & lower_bound = work.lower_bound;
+  auto & reverse_parent = work.reverse_parent;
+  auto & reverse_state = work.reverse_state;
+  auto & reverse_open = work.reverse_open;
+  // Seed only the bounding rectangle. The distance predicate and row-major
+  // insertion order match the full-grid scan.
+  const auto for_goal_cells = [&](double radius_m, const auto & visit) {
+      const double cells = std::ceil(radius_m / map.getResolution()) + 1.0;
+      const auto low = [cells](unsigned int cell) {
+          return static_cast<int>(std::max(0.0, cell - cells));
+        };
+      const auto high = [cells](unsigned int cell, unsigned int size) {
+          return static_cast<int>(std::min(double(size - 1), cell + cells));
+        };
+      for (int y = low(gy); y <= high(gy, h); ++y) {
+        check();
+        for (int x = low(gx); x <= high(gx, w); ++x) {
+          const size_t cell = size_t(y) * w + x;
+          if (traversable(cell)) {visit(cell);}
+        }
+      }
+    };
+  const auto is_grid_goal = [&](size_t cell) {
+      return cell == goal_cell ||
+             (o.tolerance > 0.0 && distance(center(cell), goal) <= o.tolerance + kEpsilon);
+    };
+  const auto reset_grid_search = [&]() {
+      lower_bound.resize(count);
+      reverse_parent.resize(count);
+      reverse_state.assign(count, Unvisited);
+      reverse_open.clear();
+    };
+  const auto visit_neighbors = [&](size_t cell, const auto & visit) {
+      const int x = cell % w, y = cell / w;
+      for (size_t dir = 0; dir < 8; ++dir) {
+        const int nx = x + kDx[dir], ny = y + kDy[dir];
+        if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
+        const size_t next = size_t(ny) * w + nx;
+        if (reverse_state[next] == Settled || !traversable(next)) {continue;}
+        const bool diagonal = kDx[dir] && kDy[dir];
+        if (diagonal &&
+          (!traversable(size_t(y) * w + nx) || !traversable(size_t(ny) * w + x))) {continue;}
+        visit(next, diagonal);
+      }
+    };
+  const double cardinal_step = map.getResolution();
+  const double diagonal_step = cardinal_step * std::sqrt(2.0);
+  const auto grid_cost = [&](size_t from, size_t to, bool diagonal, double g) {
+      return g + (diagonal ? diagonal_step : cardinal_step) * (travel[from] + travel[to]) * 0.5;
+    };
+  const auto enqueue = [&](size_t cell, double g, double h_value) {
+      lower_bound[cell] = g;
+      reverse_state[cell] = Queued;
+      reverse_open.push({g + h_value, g, cell});
+    };
+  const auto enqueue_if_better = [&](size_t next, double g, size_t parent, const auto & estimate) {
+      if (g < (reverse_state[next] == Unvisited ? kInfinity : lower_bound[next])) {
+        reverse_parent[next] = static_cast<int>(parent);
+        enqueue(next, g, estimate(next));
+      }
+    };
+  const auto zero_estimate = [](size_t) {return 0.0;};
+  const auto seed_reverse = [&]() {
+      const Timer timer{result.reverse_ms};
+      reset_grid_search();
+      for_goal_cells(o.tolerance + kEpsilon, [&](size_t cell) {
+          if (is_grid_goal(cell)) {
+            reverse_parent[cell] = static_cast<int>(cell);
+            enqueue(cell, 0.0, 0.0);
+          }
+        });
+    };
+  bool track_reverse_parent = true;
   const auto heuristic = [&](size_t requested) {
-      while (!settled[requested] && !reverse_open.empty()) {
+      if (reverse_state[requested] == Settled) {return lower_bound[requested];}
+      const Timer timer{result.reverse_ms};
+      while (reverse_state[requested] != Settled && !reverse_open.empty()) {
         if ((result.distance_expanded & 255u) == 0) {check();}
         const auto current = reverse_open.top(); reverse_open.pop();
         const size_t cell = current.state;
-        if (settled[cell] || current.g != lower_bound[cell]) {continue;}
-        settled[cell] = 1; ++result.distance_expanded;
-        const int x = cell % w, y = cell / w;
-        for (size_t dir = 0; dir < 8; ++dir) {
-          const int nx = x + kDx[dir], ny = y + kDy[dir];
-          if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
-          const size_t next = size_t(ny) * w + nx;
-          if (settled[next] || !traversable(next)) {continue;}
-          if (kDx[dir] && kDy[dir] &&
-            (!traversable(size_t(y) * w + nx) || !traversable(size_t(ny) * w + x))) {continue;}
-          const double step = map.getResolution() * (kDx[dir] && kDy[dir] ? std::sqrt(2.0) : 1.0);
-          const double candidate = current.g + step * (travel[cell] + travel[next]) * 0.5;
-          if (candidate < lower_bound[next]) {
-            lower_bound[next] = candidate; reverse_parent[next] = static_cast<int>(cell);
-            reverse_open.push({candidate, candidate, next});
-          }
-        }
+        if (reverse_state[cell] == Settled || current.g != lower_bound[cell]) {continue;}
+        reverse_state[cell] = Settled; ++result.distance_expanded;
+        visit_neighbors(cell, [&](size_t next, bool diagonal) {
+            const double candidate = grid_cost(cell, next, diagonal, current.g);
+            if (track_reverse_parent) {
+              enqueue_if_better(next, candidate, cell, zero_estimate);
+            } else if (candidate < (reverse_state[next] == Unvisited ? kInfinity : lower_bound[next])) {
+              enqueue(next, candidate, 0.0);
+            }
+          });
       }
-      return lower_bound[requested];
+      return reverse_state[requested] == Unvisited ? kInfinity : lower_bound[requested];
     };
-  if (!std::isfinite(heuristic(start_cell))) {
-    throw nav2_core::NoValidPathCouldBeFound("Start and goal are in disconnected grid regions");
-  }
+  const auto require_connected = [&]() {
+      seed_reverse();
+      if (!std::isfinite(heuristic(start_cell))) {
+        throw nav2_core::NoValidPathCouldBeFound("Start and goal are in disconnected grid regions");
+      }
+    };
+  const auto forward_grid_path = [&]() {
+      const Timer timer{result.grid_search_ms};
+      reset_grid_search();
+      int min_x = int(w), min_y = int(h), max_x = -1, max_y = -1;
+      for_goal_cells(o.tolerance + kEpsilon, [&](size_t cell) {
+          if (is_grid_goal(cell)) {
+            const int x = cell % w, y = cell / w;
+            min_x = std::min(min_x, x); max_x = std::max(max_x, x);
+            min_y = std::min(min_y, y); max_y = std::max(max_y, y);
+          }
+        });
+      if (max_x < 0) {return std::vector<size_t>{};}
+      // Octile distance to the bounding rectangle of valid goal cells. All
+      // grid edges cost at least their geometric length, even inside the box.
+      const auto estimate = [&](size_t cell) {
+          const int x = cell % w, y = cell / w;
+          const int dx = std::max({0, min_x - x, x - max_x});
+          const int dy = std::max({0, min_y - y, y - max_y});
+          return (std::max(dx, dy) - std::min(dx, dy)) * cardinal_step +
+                 std::min(dx, dy) * diagonal_step;
+        };
+      enqueue(start_cell, 0.0, estimate(start_cell));
+      while (!reverse_open.empty()) {
+        if ((result.grid_expanded & 255u) == 0) {check();}
+        const auto current = reverse_open.top(); reverse_open.pop();
+        const auto cell = current.state;
+        if (reverse_state[cell] == Settled || current.g != lower_bound[cell]) {continue;}
+        reverse_state[cell] = Settled;
+        ++result.grid_expanded;
+        const int x = cell % w, y = cell / w;
+        if (x >= min_x && x <= max_x && y >= min_y && y <= max_y && is_grid_goal(cell)) {
+          std::vector<size_t> path;
+          for (size_t next = cell; next != start_cell; next = size_t(reverse_parent[next])) {
+            check();
+            path.push_back(next);
+          }
+          path.push_back(start_cell);
+          std::reverse(path.begin(), path.end());
+          return path;
+        }
+        visit_neighbors(cell, [&](size_t next, bool diagonal) {
+            enqueue_if_better(next, grid_cost(cell, next, diagonal, current.g), cell, estimate);
+          });
+      }
+      return std::vector<size_t>{};
+    };
   const auto finish = [&](const std::vector<Point> & raw, double terminal_yaw) {
+      const Timer timer{result.postprocess_ms};
       Result output = result;
       output.raw_points = raw.size();
       auto post_options = safety_options;
       post_options.cost_travel_multiplier = total_weight;
-      PathProcessor post(guidance, footprint, post_options, guarded_cancel);
-      const auto processed = post.process(raw, start_yaw, terminal_yaw);
-      output.points = processed.points;
+      PathProcessor post(map, footprint, post_options, guarded_cancel, guidance);
+      auto processed = post.process(raw, start_yaw, terminal_yaw);
+      output.points = std::move(processed.points);
       output.rounded_corners = processed.rounded_corners;
       output.used_fallback = processed.used_fallback;
       output.final_yaw = terminal_yaw;
       if (o.use_final_approach_orientation && output.points.size() > 1) {
         output.final_yaw = heading(output.points[output.points.size() - 2], output.points.back());
       }
+      const auto check_started = Clock::now();
       if (!safety.validPath(output.points, start_yaw, output.final_yaw)) {
         throw nav2_core::NoValidPathCouldBeFound("Final Voronoi path failed swept-footprint validation");
       }
-      check(); return output;
+      output.collision_ms += elapsedMs(check_started);
+      check();
+      output.postprocess_ms += elapsedMs(timer.start);
+      return output;
     };
   // Exact poses are virtual endpoints, rather than compulsory visits to their
   // containing cell centers. A short diagonal snap can require a large rotation
@@ -234,6 +381,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     };
   std::vector<size_t> start_connections, goal_connections;
   const auto connect_endpoints = [&]() {
+      const Timer timer{result.endpoints_ms};
       for (size_t cell : nearby_cells(start, sx, sy)) {
         check();
         const Point p = center(cell);
@@ -255,33 +403,52 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     // A cell path can become feasible after shortcuts and fillets remove its
     // artificial 45-degree stair-step turns. It is only a candidate: both the
     // processor and the original snapshot must validate the complete output.
-    std::vector<Point> candidate{start};
-    size_t cell = start_cell;
-    while (true) {
-      check(); candidate.push_back(center(cell));
-      if (reverse_parent[cell] == static_cast<int>(cell)) {break;}
-      cell = static_cast<size_t>(reverse_parent[cell]);
-    }
-    // Reverse seeds include tolerance cells. Always try connecting to the exact
-    // goal first; heading-aware search decides tolerated endpoints if this fails.
-    candidate.push_back(goal);
-    double final = goal_yaw;
-    if (o.use_final_approach_orientation) {
-      final = start_yaw;
-      for (size_t i = candidate.size() - 1; i > 0; --i) {
-        if (distance(candidate[i - 1], candidate.back()) > kEpsilon) {
-          final = heading(candidate[i - 1], candidate.back()); break;
+    const auto try_grid_candidate = [&](const std::vector<size_t> & cells) -> std::optional<Result> {
+        std::vector<Point> candidate{start};
+        for (const auto cell : cells) {
+          check();
+          candidate.push_back(center(cell));
         }
-      }
+        // A grid candidate can end at a tolerance cell. Try the exact goal
+        // first; heading-aware search can return a tolerated endpoint later.
+        candidate.push_back(goal);
+        double final = goal_yaw;
+        if (o.use_final_approach_orientation) {
+          final = start_yaw;
+          for (size_t i = candidate.size() - 1; i > 0; --i) {
+            if (distance(candidate[i - 1], candidate.back()) > kEpsilon) {
+              final = heading(candidate[i - 1], candidate.back()); break;
+            }
+          }
+        }
+        try {
+          ++result.grid_candidates;
+          auto output = finish(candidate, final);
+          output.used_grid_candidate = true;
+          return output;
+        } catch (const nav2_core::NoValidPathCouldBeFound & e) {
+          candidate_failure = e.what();
+          check();
+          return std::nullopt;
+        }
+      };
+    const auto forward = forward_grid_path();
+    if (forward.empty()) {
+      throw nav2_core::NoValidPathCouldBeFound("Start and goal are in disconnected grid regions");
     }
-    try {
-      ++result.grid_candidates;
-      auto output = finish(candidate, final);
-      output.used_grid_candidate = true;
-      return output;
-    } catch (const nav2_core::NoValidPathCouldBeFound & e) {
-      candidate_failure = e.what();
-      check();  // Strict heading-aware search remains available below.
+    if (auto output = try_grid_candidate(forward)) {return std::move(*output);}
+
+    // Equal-cost routes can have different swept footprints. Give the old
+    // reverse search's route a chance before trying other seed/weight choices.
+    require_connected();
+    std::vector<size_t> reverse;
+    for (size_t cell = start_cell; ; cell = size_t(reverse_parent[cell])) {
+      check();
+      reverse.push_back(cell);
+      if (reverse_parent[cell] == static_cast<int>(cell)) {break;}
+    }
+    if (reverse != forward) {
+      if (auto output = try_grid_candidate(reverse)) {return std::move(*output);}
     }
     connect_endpoints();
     // Seed a second reverse search with approach-compatible goal connections.
@@ -291,31 +458,34 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     // optimum. This only changes candidate generation; original cost metrics
     // and swept-footprint validation still decide whether it can be returned.
     for (double guidance_scale : {0.25, 0.5, 0.0, 1.0}) {
-      std::vector<double> costs(count, std::numeric_limits<double>::infinity());
-      std::vector<int> parent(count, -1);
-      std::vector<unsigned char> closed(count, 0), starts(count, 0);
-      std::priority_queue<Entry> queue;
-      for (size_t cell : start_connections) {starts[cell] = 1;}
+      if (start_connections.empty() || goal_connections.empty()) {break;}
+      auto search_started = Clock::now();
+      std::fill(reverse_state.begin(), reverse_state.end(), Unvisited);
+      reverse_open.clear();
       for (size_t cell : goal_connections) {
-        costs[cell] = distance(center(cell), goal); parent[cell] = static_cast<int>(cell);
-        queue.push({costs[cell], costs[cell], cell});
+        lower_bound[cell] = distance(center(cell), goal);
+        reverse_parent[cell] = static_cast<int>(cell);
+        reverse_state[cell] = Queued;
+        reverse_open.push({lower_bound[cell], lower_bound[cell], cell});
       }
       std::vector<Point> attempted_starts;
-      while (!start_connections.empty() && !queue.empty() && attempted_starts.size() < 4) {
+      while (!reverse_open.empty() && attempted_starts.size() < 4) {
         check();
-        const auto current = queue.top(); queue.pop();
+        const auto current = reverse_open.top(); reverse_open.pop();
         const size_t cell = current.state;
-        if (closed[cell] || current.g != costs[cell]) {continue;}
-        closed[cell] = 1; ++result.distance_expanded;
+        if (reverse_state[cell] == Settled || current.g != lower_bound[cell]) {continue;}
+        reverse_state[cell] = Settled; ++result.distance_expanded;
         const Point p = center(cell);
-        const bool distinct = std::all_of(attempted_starts.begin(), attempted_starts.end(),
-          [&](Point previous) {return distance(previous, p) >= 2.0 * map.getResolution();});
-        if (starts[cell] && distinct) {
+        // Endpoint connections are collected in cell-index order.
+        if (std::binary_search(start_connections.begin(), start_connections.end(), cell) &&
+          std::all_of(attempted_starts.begin(), attempted_starts.end(),
+          [&](Point previous) {return distance(previous, p) >= 2.0 * map.getResolution();}))
+        {
           attempted_starts.push_back(p);
           std::vector<Point> alternative{start};
-          for (size_t next = cell; ; next = static_cast<size_t>(parent[next])) {
+          for (size_t next = cell; ; next = static_cast<size_t>(reverse_parent[next])) {
             check(); alternative.push_back(center(next));
-            if (parent[next] == static_cast<int>(next)) {break;}
+            if (reverse_parent[next] == static_cast<int>(next)) {break;}
           }
           alternative.push_back(goal);
           double final = goal_yaw;
@@ -326,6 +496,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
               }
             }
           }
+          result.reverse_ms += elapsedMs(search_started);
           try {
             ++result.grid_candidates;
             auto output = finish(alternative, final);
@@ -333,36 +504,39 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
             return output;
           } catch (const nav2_core::NoValidPathCouldBeFound & e) {
             candidate_failure = e.what(); check();
+            search_started = Clock::now();
           }
         }
-        const int x = cell % w, y = cell / w;
-        for (size_t dir = 0; dir < 8; ++dir) {
-          const int nx = x + kDx[dir], ny = y + kDy[dir];
-          if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
-          const size_t next = size_t(ny) * w + nx;
-          if (closed[next] || !traversable(next)) {continue;}
-          if (kDx[dir] && kDy[dir] &&
-            (!traversable(size_t(y) * w + nx) || !traversable(size_t(ny) * w + x))) {continue;}
-          const double candidate_cost = current.g + distance(p, center(next)) *
-            (1.0 + guidance_scale * ((travel[cell] + travel[next]) * 0.5 - 1.0));
-          if (candidate_cost < costs[next]) {
-            costs[next] = candidate_cost; parent[next] = static_cast<int>(cell);
-            queue.push({candidate_cost, candidate_cost, next});
-          }
-        }
+        visit_neighbors(cell, [&](size_t next, bool) {
+            const double candidate_cost = current.g + distance(p, center(next)) *
+              (1.0 + guidance_scale * ((travel[cell] + travel[next]) * 0.5 - 1.0));
+            enqueue_if_better(next, candidate_cost, cell, zero_estimate);
+          });
       }
+      result.reverse_ms += elapsedMs(search_started);
     }
   } else {
+    require_connected();
     connect_endpoints();
   }
   // Each directed translation and heading pair is checked at most once per
   // snapshot. This is particularly important for long polygons in tight turns.
-  std::vector<int8_t> pose_cache(count * 8, -1), translation_cache(count * 8, -1);
-  std::vector<uint64_t> rotation_known(count, 0), rotation_free(count, 0);
+  const auto strict_started = Clock::now();
+  const double reverse_before_strict = result.reverse_ms;
+  auto & collision = work.collision;
+  collision.assign(count, CollisionCache{});
+  const auto cached_check = [](uint16_t & bits, size_t dir, const auto & validate) {
+      const auto known = static_cast<uint16_t>(1u << dir);
+      const auto free = static_cast<uint16_t>(known << 8);
+      if (!(bits & known)) {
+        bits |= known;
+        if (validate()) {bits |= free;}
+      }
+      return (bits & free) != 0;
+    };
   const auto pose_valid = [&](size_t cell, size_t dir) {
-      auto & cached = pose_cache[cell * 8 + dir];
-      if (cached < 0) {cached = safety.validPose(center(cell), dir * kPi / 4.0) ? 1 : 0;}
-      return cached != 0;
+      return cached_check(collision[cell].poses, dir,
+          [&] {return safety.validPose(center(cell), dir * kPi / 4.0);});
     };
   const auto edge_valid = [&](size_t a_cell, size_t b_cell, size_t from_dir,
       size_t to_dir, double from, double to) {
@@ -374,36 +548,41 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       {
         return true;
       }
+      const Timer timer{result.collision_ms};
       if (!pose_valid(a_cell, to_dir) || !pose_valid(b_cell, to_dir)) {return false;}
-      if (from_dir < 8) {
-        const uint64_t bit = uint64_t{1} << (from_dir * 8 + to_dir);
-        if (!(rotation_known[a_cell] & bit)) {
-          const uint64_t reverse_bit = uint64_t{1} << (to_dir * 8 + from_dir);
+      if (from_dir < 8 && from_dir != to_dir) {
+        // Rotations are symmetric: store each unordered pair in one of 28 bits.
+        const auto first = std::min(from_dir, to_dir), second = std::max(from_dir, to_dir);
+        const uint32_t bit = uint32_t{1} << (second * (second - 1) / 2 + first);
+        auto & cache = collision[a_cell];
+        if (!(cache.rotation_known & bit)) {
           const bool valid = pose_valid(a_cell, from_dir) && safety.validPath({a}, from, to);
-          rotation_known[a_cell] |= bit | reverse_bit;
-          if (valid) {rotation_free[a_cell] |= bit | reverse_bit;}
+          cache.rotation_known |= bit;
+          if (valid) {cache.rotation_free |= bit;}
         }
-        if (!(rotation_free[a_cell] & bit)) {return false;}
-      } else if (!safety.validPath({a}, from, to)) {return false;}
-      auto & cached = translation_cache[a_cell * 8 + to_dir];
-      if (cached < 0) {cached = safety.validPath({a, b}, to, to) ? 1 : 0;}
-      return cached != 0;
+        if (!(cache.rotation_free & bit)) {return false;}
+      } else if (from_dir >= 8 && !safety.validPath({a}, from, to)) {return false;}
+      return cached_check(collision[a_cell].translations, to_dir,
+          [&] {return safety.validPath({a, b}, to, to);});
     };
   std::unordered_map<size_t, Record> records;
-  std::priority_queue<Entry> open;
-  // Long exact-goal connections bypass the old containing goal cell. Seed all
+  auto & open = work.open;
+  open.clear();
+  // Long exact-goal connections bypass the containing goal cell. Seed all
   // possible terminal cells at zero to keep the lattice heuristic admissible.
-  std::fill(lower_bound.begin(), lower_bound.end(), std::numeric_limits<double>::infinity());
-  std::fill(settled.begin(), settled.end(), 0);
-  reverse_open = {};
-  for (size_t cell = 0; cell < count; ++cell) {
-    if ((cell & 4095u) == 0) {check();}
-    if (traversable(cell) && distance(center(cell), goal) <=
-      std::max(connection_radius, o.tolerance) + kEpsilon)
-    {
-      lower_bound[cell] = 0.0;
-      reverse_open.push({0.0, 0.0, cell});
-    }
+  {
+    const Timer timer{result.reverse_ms};
+    track_reverse_parent = false;
+    std::fill(reverse_state.begin(), reverse_state.end(), Unvisited);
+    reverse_open.clear();
+    const double terminal_radius = std::max(connection_radius, o.tolerance) + kEpsilon;
+    for_goal_cells(terminal_radius, [&](size_t cell) {
+        if (distance(center(cell), goal) <= terminal_radius) {
+          lower_bound[cell] = 0.0;
+          reverse_state[cell] = Queued;
+          reverse_open.push({0.0, 0.0, cell});
+        }
+      });
   }
   records.emplace(root, Record{0.0, root});
   open.push({heuristic(start_cell), 0.0, root});
@@ -500,6 +679,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     if (state == root) {break;}
   }
   std::reverse(raw.begin(), raw.end()); raw.push_back(terminal_point);
+  result.strict_ms = elapsedMs(strict_started) - (result.reverse_ms - reverse_before_strict);
   return finish(raw, terminal_yaw);
 }
 }  // namespace voronoi_global_planner

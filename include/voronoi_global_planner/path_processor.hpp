@@ -47,6 +47,10 @@ public:
   PathProcessor(const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
     std::function<bool()> cancel_checker = {});
+  // center_costs, when supplied, uses the snapshot's cell order and must outlive this processor.
+  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+    const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
+    std::function<bool()> cancel_checker, const std::vector<unsigned char> & center_costs);
   PathProcessingResult process(const std::vector<Point> & input, double start_yaw, double final_yaw);
   bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
   bool validPose(Point p, double yaw) const;
@@ -55,6 +59,7 @@ public:
 private:
   struct Metrics {double cost{0.0}; int peak{0}; bool valid{true};};
   const nav2_costmap_2d::Costmap2D & map_;
+  const unsigned char * center_costs_;
   PathProcessingOptions options_;
   std::vector<Point> footprint_;
   double radius_{0.0};

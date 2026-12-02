@@ -24,11 +24,20 @@ public:
     const geometry_msgs::msg::PoseStamped & goal, std::function<bool()> cancel_checker) override;
 
 private:
+  struct RuntimeOptions
+  {
+    std::mutex mutex;
+    Options options;
+  };
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::OccupancyGrid>::SharedPtr skeleton_pub_;
   std::unique_ptr<Planner> planner_;
-  Options options_;
+  std::shared_ptr<RuntimeOptions> runtime_options_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr validate_parameters_;
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr commit_parameters_;
+  std::optional<size_t> published_revision_;
+  nav2_costmap_2d::Costmap2D snapshot_;
   std::string name_;
   std::mutex mutex_;
 };

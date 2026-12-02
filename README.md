@@ -55,12 +55,13 @@ length * average(1 + cost_travel_multiplier * cost/252
 ```
 
 骨架为空时中轴项为 0，仍可搜索。开阔区远离障碍时骨架吸引自然衰减。
-首先从反向距离场提取低代价栅格候选，尝试直线化和局部圆弧，并完整验证结果。
+首先用正向 A* 生成低代价栅格候选，启发式为到目标格与容差格外接矩形的八邻域距离。
+对候选尝试直线化和局部圆弧，并完整验证结果。
 这允许去掉栅格阶梯引入的人工转向，在倾斜窄走廊中输出连续方向的直线。
-候选无法通过轮廓校验时，先构造真实起终点附近的多个完整轮廓可达连接。
+候选无法通过轮廓校验时，尝试反向 Dijkstra 得到的候选，之后构造真实起终点附近的多个完整轮廓可达连接。
 局部连接范围为 `max(0.5 m, 两倍 padded footprint 外接半径, 四格)`，不会移动输入端点。
 以可行的终点进场连接为反向搜索种子，分别使用原软代价的 0.25、0.5、0、1 倍生成候选，
-每种最多尝试四个间隔至少两格的起点连接；加上首条路线，最多验证17条候选。
+每种最多尝试四个间隔至少两格的起点连接，加上前两次搜索，最多验证 18 条候选。
 这些缩放只用于生成不同候选，后处理仍使用原始完整引导代价，最终仍在原 costmap 检查。
 接受第一条完整验证通过的路线，不承诺全局最小代价，也不保证枚举所有拓扑。
 仍未找到路径时，再按八个到达方向分别维护代价与父节点，
@@ -93,8 +94,11 @@ InflationLayer，因此实时障碍只有进入全局 costmap 后才会影响本
 
 ## 参数
 
-参数在 lifecycle configure 时读取并声明为只读；修改后重新启动或 cleanup/configure。
 参数位于 planner ID 下，例如 `GridBased.voronoi_weight`。
+`cost_travel_multiplier`、`voronoi_weight`、`clearance_weight` 和
+`straightening.min_clearance` 支持通过 planner_server 参数服务热更新。
+可以用原子参数服务一起修改多个值，下一次规划读取通过校验的整组参数。
+其余参数在 lifecycle configure 时读取并声明为只读。
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
@@ -111,7 +115,7 @@ InflationLayer，因此实时障碍只有进入全局 costmap 后才会影响本
 | `turn_penalty` | 0.05 m/rad | 搜索转向代价，偏好少拐弯 |
 | `use_final_approach_orientation` | false | true 时最后 yaw 沿最终路径，否则保留请求 yaw |
 | `try_grid_path_first` | true | 先验证原始与端点感知的备选栅格路线；关闭时直接进行支持多端点连接的严格八方向搜索；转向惩罚仅用于严格方向搜索 |
-| `publish_voronoi` | false | 发布 `<planner_id>/voronoi_grid`，100 为骨架，0 为背景 |
+| `publish_voronoi` | false | 在成功规划时发布新版本的骨架到 `<planner_id>/voronoi_grid`，100 为骨架，0 为背景 |
 
 `straightening.*` 由本包的 `PathProcessingOptions` 和 `PathProcessor` 实现，参数如下：
 
