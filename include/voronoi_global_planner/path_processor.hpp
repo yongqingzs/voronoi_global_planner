@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include "geometry_msgs/msg/point.hpp"
@@ -51,9 +52,14 @@ public:
   PathProcessor(const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
     std::function<bool()> cancel_checker, const std::vector<unsigned char> & center_costs);
-  PathProcessingResult process(const std::vector<Point> & input, double start_yaw, double final_yaw);
+  PathProcessingResult process(const std::vector<Point> & input, double start_yaw,
+    double final_yaw, bool escape_start_cell = false);
   bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
+  bool validStartEscape(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
   bool validPose(Point p, double yaw) const;
+  bool validStartPose(Point p, double yaw) const;
+  bool validSweptPose(Point p, double yaw) const;
+  const std::string & lastFailure() const {return last_failure_;}
   std::vector<Point> resample(const std::vector<Point> & points) const;
 
 private:
@@ -70,13 +76,23 @@ private:
   void checkCancel() const;
   void checkDeadline() const;
   bool blocked(unsigned char cost) const;
-  bool validRotation(Point p, double from, double to) const;
-  bool validSegment(Point a, Point b) const;
-  Metrics metrics(const std::vector<Point> & path) const;
-  Metrics segmentMetrics(Point a, Point b) const;
+  bool validPose(Point p, double yaw, double sweep_margin,
+    std::optional<size_t> start_cell = {}) const;
+  bool validRotation(Point p, double from, double to, bool refine = false,
+    std::optional<size_t> start_cell = {}) const;
+  bool validSegment(Point a, Point b, bool refine = false,
+    std::optional<size_t> start_cell = {}, bool check_center_cells = false) const;
+  bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw,
+    std::optional<size_t> start_cell) const;
+  std::optional<size_t> cellAt(Point p) const;
+  bool touchesCell(Point p, size_t cell) const;
+  bool validCenterCost(unsigned char cost, size_t cell,
+    std::optional<size_t> start_cell) const;
+  Metrics metrics(const std::vector<Point> & path, std::optional<size_t> start_cell = {}) const;
+  Metrics segmentMetrics(Point a, Point b, std::optional<size_t> start_cell = {}) const;
   bool acceptable(const Metrics & candidate, const Metrics & baseline) const;
   std::vector<Point> simplify(const std::vector<Point> & path, double start_yaw,
-    double final_yaw) const;
+    double final_yaw, std::optional<size_t> start_cell) const;
   std::vector<Point> roundCorners(const std::vector<Point> & path, size_t & rounded) const;
 };
 }  // namespace voronoi_global_planner

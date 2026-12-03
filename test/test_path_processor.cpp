@@ -169,11 +169,40 @@ TEST(PathProcessor, ExtraClearanceIsOptIn)
   obstacle(map, 2.275, 2.025);
   PathProcessingOptions options;
   EXPECT_DOUBLE_EQ(options.min_clearance, 0.0);
-  // 2.5 cm gap from the already padded input footprint: optional 2 cm
-  // clearance plus the 1.25 cm sampling allowance used to reject this pose.
+  // The gap is 2.5 cm. The static pose allows 2 cm of clearance,
+  // but that clearance plus the standard swept margin exceeds the gap.
   EXPECT_TRUE(PathProcessor(map, rectangle(), options).validPose({2.025, 2.025}, 0));
   options.min_clearance = 0.02;
-  EXPECT_FALSE(PathProcessor(map, rectangle(), options).validPose({2.025, 2.025}, 0));
+  PathProcessor processor(map, rectangle(), options);
+  EXPECT_TRUE(processor.validPose({2.025, 2.025}, 0));
+  EXPECT_FALSE(processor.validSweptPose({2.025, 2.025}, 0));
+}
+
+TEST(PathProcessor, RefinesNearWallSweepWithoutAllowingRotationIntoWall)
+{
+  Costmap2D map(60, 40, 0.1, 0, 0);
+  for (unsigned int x = 0; x < 60; ++x) {map.setCost(x, 20, 254);}
+  PathProcessor processor(map, rectangle(), PathProcessingOptions{});
+  const Point start{1.05, 1.895};
+  ASSERT_TRUE(processor.validPose(start, 0));
+  ASSERT_FALSE(processor.validSweptPose(start, 0));
+  EXPECT_TRUE(processor.validPath({start, {3.05, start.y}}, 0, 0));
+  EXPECT_FALSE(processor.validPath({start, {3.05, start.y}}, 0, 3.141592653589793));
+}
+
+TEST(PathProcessor, StartEscapeAllowsOnlyTheInitialVisitToTheStartCell)
+{
+  Costmap2D map(60, 40, 0.1, 0, 0);
+  map.setCost(10, 10, 253);
+  PathProcessor processor(map, rectangle(), PathProcessingOptions{});
+  const Point start{1.025, 1.05};
+  const Point goal{2.05, 1.05};
+  EXPECT_FALSE(processor.validPath({start, goal}, 0, 0));
+  EXPECT_TRUE(processor.validStartEscape({start, {1.1, 1.05}, goal}, 0, 0));
+  EXPECT_FALSE(processor.validStartEscape({start, {1.05, 1.05}}, 0, 0));
+  EXPECT_FALSE(processor.validStartEscape({start, goal, start, goal}, 0, 0));
+  map.setCost(11, 10, 253);
+  EXPECT_FALSE(processor.validStartEscape({start, goal}, 0, 0));
 }
 
 TEST(PathProcessor, TimeoutStillValidatesAndResamplesFallback)

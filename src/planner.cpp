@@ -115,31 +115,47 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   auto safety_options = o.straightening;
   safety_options.allow_unknown = o.allow_unknown;
   safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
-  PathProcessor safety(map, footprint, safety_options, guarded_cancel);
-  if (!safety.validPose(start, start_yaw)) {
-    throw nav2_core::StartOccupied("Voronoi start footprint is in collision");
+  const size_t start_cell = size_t(sy) * w + sx, goal_cell = size_t(gy) * w + gx;
+  const auto * costs = map.getCharMap();
+  const auto traversable = [&](size_t cell) {
+      const auto cost = costs[cell];
+      return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
+             cost <= safety_options.max_center_cost;
+    };
+  const auto start_cost = costs[start_cell];
+  if (start_cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+    (start_cost == nav2_costmap_2d::NO_INFORMATION && !o.allow_unknown))
+  {
+    throw nav2_core::StartOccupied(
+            "Voronoi start center is blocked: cost=" + std::to_string(start_cost));
   }
-  const bool goal_valid = safety.validPose(goal, goal_yaw);
+  const bool escape_start_cell = !traversable(start_cell);
+  PathProcessor safety(map, footprint, safety_options, guarded_cancel);
+  const auto valid_from_start = [&](const std::vector<Point> & path, double final_yaw) {
+      return escape_start_cell ? safety.validStartEscape(path, start_yaw, final_yaw) :
+             safety.validPath(path, start_yaw, final_yaw);
+    };
+  if (!(escape_start_cell ? safety.validStartPose(start, start_yaw) :
+    safety.validPose(start, start_yaw)))
+  {
+    throw nav2_core::NoValidPathCouldBeFound(
+            "Voronoi start footprint is invalid at yaw=" + std::to_string(start_yaw) +
+            ": " + safety.lastFailure());
+  }
+  const bool goal_valid = safety.validSweptPose(goal, goal_yaw);
   if (!goal_valid && o.tolerance == 0.0 && !o.use_final_approach_orientation) {
     throw nav2_core::GoalOccupied("Voronoi goal footprint is in collision");
   }
-  if (distance(start, goal) < kEpsilon && safety.validPath({start}, start_yaw,
+  if (distance(start, goal) < kEpsilon && valid_from_start({start},
       o.use_final_approach_orientation ? start_yaw : goal_yaw))
   {
     result.points = {start}; result.final_yaw = o.use_final_approach_orientation ? start_yaw : goal_yaw;
     result.raw_points = 1; check(); return result;
   }
 
-  const size_t start_cell = size_t(sy) * w + sx, goal_cell = size_t(gy) * w + gx;
   const auto center = [&](size_t cell) {
       Point p;
       map.mapToWorld(cell % w, cell / w, p.x, p.y); return p;
-    };
-  const auto * costs = map.getCharMap();
-  const auto traversable = [&](size_t cell) {
-      const auto cost = costs[cell];
-      return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
-             cost <= safety_options.max_center_cost;
     };
 
   // A smooth medial-axis potential, with bounded influence in open areas.
@@ -344,7 +360,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       auto post_options = safety_options;
       post_options.cost_travel_multiplier = total_weight;
       PathProcessor post(map, footprint, post_options, guarded_cancel, guidance);
-      auto processed = post.process(raw, start_yaw, terminal_yaw);
+      auto processed = post.process(raw, start_yaw, terminal_yaw, escape_start_cell);
       output.points = std::move(processed.points);
       output.rounded_corners = processed.rounded_corners;
       output.used_fallback = processed.used_fallback;
@@ -353,7 +369,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         output.final_yaw = heading(output.points[output.points.size() - 2], output.points.back());
       }
       const auto check_started = Clock::now();
-      if (!safety.validPath(output.points, start_yaw, output.final_yaw)) {
+      if (!valid_from_start(output.points, output.final_yaw)) {
         throw nav2_core::NoValidPathCouldBeFound("Final Voronoi path failed swept-footprint validation");
       }
       output.collision_ms += elapsedMs(check_started);
@@ -386,7 +402,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         check();
         const Point p = center(cell);
         const double yaw = distance(start, p) < kEpsilon ? start_yaw : heading(start, p);
-        if (safety.validPath({start, p}, start_yaw, yaw)) {start_connections.push_back(cell);}
+        if (valid_from_start({start, p}, yaw)) {start_connections.push_back(cell);}
       }
       for (size_t cell : nearby_cells(goal, gx, gy)) {
         check();
@@ -407,6 +423,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         std::vector<Point> candidate{start};
         for (const auto cell : cells) {
           check();
+          if (escape_start_cell && cell == start_cell) {continue;}
           candidate.push_back(center(cell));
         }
         // A grid candidate can end at a tolerance cell. Try the exact goal
@@ -433,22 +450,29 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         }
       };
     const auto forward = forward_grid_path();
-    if (forward.empty()) {
+    if (forward.empty() && !escape_start_cell) {
       throw nav2_core::NoValidPathCouldBeFound("Start and goal are in disconnected grid regions");
     }
-    if (auto output = try_grid_candidate(forward)) {return std::move(*output);}
+    if (!forward.empty()) {
+      if (auto output = try_grid_candidate(forward)) {return std::move(*output);}
+    }
 
     // Equal-cost routes can have different swept footprints. Give the old
     // reverse search's route a chance before trying other seed/weight choices.
-    require_connected();
-    std::vector<size_t> reverse;
-    for (size_t cell = start_cell; ; cell = size_t(reverse_parent[cell])) {
-      check();
-      reverse.push_back(cell);
-      if (reverse_parent[cell] == static_cast<int>(cell)) {break;}
-    }
-    if (reverse != forward) {
-      if (auto output = try_grid_candidate(reverse)) {return std::move(*output);}
+    if (!escape_start_cell) {
+      require_connected();
+      std::vector<size_t> reverse;
+      for (size_t cell = start_cell; ; cell = size_t(reverse_parent[cell])) {
+        check();
+        reverse.push_back(cell);
+        if (reverse_parent[cell] == static_cast<int>(cell)) {break;}
+      }
+      if (reverse != forward) {
+        if (auto output = try_grid_candidate(reverse)) {return std::move(*output);}
+      }
+    } else {
+      // The soft-blocked root is excluded from reverse searches of the traversable grid.
+      reset_grid_search();
     }
     connect_endpoints();
     // Seed a second reverse search with approach-compatible goal connections.
@@ -516,7 +540,11 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       result.reverse_ms += elapsedMs(search_started);
     }
   } else {
-    require_connected();
+    if (escape_start_cell) {
+      reset_grid_search();
+    } else {
+      require_connected();
+    }
     connect_endpoints();
   }
   // Each directed translation and heading pair is checked at most once per
@@ -536,7 +564,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     };
   const auto pose_valid = [&](size_t cell, size_t dir) {
       return cached_check(collision[cell].poses, dir,
-          [&] {return safety.validPose(center(cell), dir * kPi / 4.0);});
+          [&] {return safety.validSweptPose(center(cell), dir * kPi / 4.0);});
     };
   const auto edge_valid = [&](size_t a_cell, size_t b_cell, size_t from_dir,
       size_t to_dir, double from, double to) {
@@ -585,7 +613,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       });
   }
   records.emplace(root, Record{0.0, root});
-  open.push({heuristic(start_cell), 0.0, root});
+  open.push({escape_start_cell ? 0.0 : heuristic(start_cell), 0.0, root});
   const size_t missing = std::numeric_limits<size_t>::max();
   size_t best = missing, terminal = missing, first_candidate_expansion = 0;
   double best_error = std::numeric_limits<double>::infinity(), terminal_yaw = goal_yaw;
@@ -601,12 +629,15 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     if (distance(a, goal) <= connection_radius + kEpsilon) {
       const double final = o.use_final_approach_orientation ?
         (distance(a, goal) < kEpsilon ? incoming : heading(a, goal)) : goal_yaw;
-      if (safety.validPath({a, goal}, incoming, final)) {
+      if (current.state == root ? valid_from_start({a, goal}, final) :
+        safety.validPath({a, goal}, incoming, final))
+      {
         terminal = current.state; terminal_yaw = final; break;
       }
     }
     const double error = distance(a, goal);
-    if (o.tolerance > 0.0 && error <= o.tolerance + kEpsilon && error < best_error &&
+    if (!(escape_start_cell && current.state == root) &&
+      o.tolerance > 0.0 && error <= o.tolerance + kEpsilon && error < best_error &&
       safety.validPath({a}, incoming, o.use_final_approach_orientation ? incoming : goal_yaw))
     {
       if (best == missing) {first_candidate_expansion = result.expanded;}
@@ -630,7 +661,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         if (!std::isfinite(estimate)) {continue;}
         for (size_t dir = 0; dir < 8; ++dir) {
           const double outgoing = dir * kPi / 4.0;
-          if (!safety.validPath({start, b}, start_yaw, outgoing)) {continue;}
+          if (!valid_from_start({start, b}, outgoing)) {continue;}
           const size_t state = next * 8 + dir;
           const double candidate = distance(start, b) * (travel[start_cell] + travel[next]) * 0.5 +
             o.turn_penalty * std::abs(std::remainder(outgoing - start_yaw, 2.0 * kPi));

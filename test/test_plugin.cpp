@@ -48,8 +48,16 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     ASSERT_TRUE(node->set_parameters_atomically(
       {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("GridBased.voronoi_weight", 5.0),
         rclcpp::Parameter("GridBased.clearance_weight", 3.0)}).successful);
-    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::StartOccupied);
+    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::NoValidPathCouldBeFound);
     ASSERT_TRUE(node->set_parameter(rclcpp::Parameter(clearance, 0.0)).successful);
+    unsigned int x, y;
+    auto * map = map_ros->getCostmap();
+    ASSERT_TRUE(map->worldToMap(start.pose.position.x, start.pose.position.y, x, y));
+    map->setCost(x, y, 253);
+    EXPECT_FALSE(plugin->createPlan(start, goal, {}).poses.empty());
+    map->setCost(x, y, 254);
+    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::StartOccupied);
+    map->setCost(x, y, 0);
     EXPECT_THROW(plugin->createPlan(start, goal, [] {return true;}), nav2_core::PlannerCancelled);
     goal.header.frame_id = "odom";
     EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::PlannerTFError);

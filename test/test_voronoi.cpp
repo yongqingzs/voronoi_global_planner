@@ -209,7 +209,74 @@ TEST(VoronoiPlanner, DiagonalCornerCuttingAndFootprintInteriorAreBlocked)
     {2.05, 1.05}, 0, o), nav2_core::NoValidPathCouldBeFound);
   map.setCost(10, 20, 0); map.setCost(12, 20, 254);
   EXPECT_THROW(planner.plan(map, rectangle(0.4, 0.3), {1.05, 2.05}, 0,
-    {2.05, 1.05}, 0, o), nav2_core::StartOccupied);
+    {2.05, 1.05}, 0, o), nav2_core::NoValidPathCouldBeFound);
+}
+
+TEST(VoronoiPlanner, PlansFromNearWallWhenOnlyTheSamplingMarginOverlaps)
+{
+  Costmap2D map(80, 30, 0.1, 0, 0);
+  for (unsigned int x = 0; x < 80; ++x) {
+    map.setCost(x, 4, 254);
+    map.setCost(x, 20, 254);
+  }
+  const auto footprint = rectangle(0.495, 0.245);
+  const auto o = options();
+  const double yaw = -0.35;
+  const Point start{1.05, 1.995 - 0.495 * std::abs(std::sin(yaw)) - 0.245 * std::cos(yaw)};
+  const Point goal{5.05, 1.25};
+  voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
+  ASSERT_TRUE(safety.validPose(start, yaw));
+  ASSERT_FALSE(safety.validSweptPose(start, yaw));
+  Planner planner;
+  const auto result = planner.plan(map, footprint, start, yaw, goal, 0, o);
+  expectSafe(map, footprint, o, result, yaw);
+  EXPECT_DOUBLE_EQ(result.points.front().y, start.y);
+  EXPECT_LT(result.points[1].y, start.y);
+  EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+
+  unsigned int x, y;
+  ASSERT_TRUE(map.worldToMap(start.x, start.y, x, y));
+  for (unsigned char cost : {254, 255}) {
+    map.setCost(x, y, cost);
+    EXPECT_THROW(planner.plan(map, footprint, start, yaw, goal, 0, o), nav2_core::StartOccupied);
+  }
+}
+
+TEST(VoronoiPlanner, SoftBlockedStartCanConnectToTraversableGrid)
+{
+  Costmap2D map(60, 40, 0.1, 0, 0);
+  const Point start{1.025, 1.05};
+  const Point goal{3.05, 1.05};
+  const auto footprint = rectangle();
+  auto o = options();
+  o.straightening.max_center_cost = 100;
+  o.straightening.output_spacing = 0.025;
+  Planner planner;
+  unsigned int x, y;
+  ASSERT_TRUE(map.worldToMap(start.x, start.y, x, y));
+  for (unsigned char cost : {253, 150}) {
+    map.setCost(x, y, cost);
+    for (bool grid_first : {false, true}) {
+      o.try_grid_path_first = grid_first;
+      const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+      ASSERT_GT(result.points.size(), 2u);
+      EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
+      EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+      EXPECT_LT(result.points[1].x, 1.1);
+      voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
+      EXPECT_TRUE(safety.validStartEscape(result.points, 0, result.final_yaw));
+    }
+  }
+  map.setCost(x, y, 253);
+  for (unsigned int ny = y - 1; ny <= y + 1; ++ny) {
+    for (unsigned int nx = x - 1; nx <= x + 1; ++nx) {map.setCost(nx, ny, 253);}
+  }
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
+
+  map.setCost(x + 1, y, 254);  // Lethal cell intersects the footprint at the original pose.
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
 }
 
 TEST(VoronoiPlanner, GoalToleranceReturnsOnlyAValidatedNearbyPose)
