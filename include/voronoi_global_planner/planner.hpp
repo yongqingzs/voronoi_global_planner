@@ -3,9 +3,10 @@
 #define VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 
 #include <functional>
-#include <cstdint>
+#include <limits>
 #include <optional>
 #include <queue>
+#include <unordered_map>
 #include <vector>
 #include "voronoi_global_planner/path_processor.hpp"
 
@@ -40,8 +41,7 @@ struct Options
   Options()
   {
     // The internal guidance map includes a medial-axis potential. Allow small
-    // lateral departures while rounding its discrete ridge; footprint safety
-    // and explicit clearance remain hard constraints.
+    // lateral departures while rounding its discrete ridge.
     straightening.peak_cost_tolerance = 30;
   }
   bool allow_unknown{false};
@@ -65,13 +65,10 @@ struct Result
 {
   std::vector<Point> points;
   double final_yaw{0.0};
-  size_t expanded{0}, distance_expanded{0}, raw_points{0}, rounded_corners{0};
-  size_t grid_candidates{0}, start_connections{0}, goal_connections{0};
-  size_t grid_expanded{0};
-  bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false}, used_grid_candidate{false};
+  size_t grid_expanded{0}, raw_points{0}, rounded_corners{0};
+  bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false};
   bool guidance_rebuilt{false};
-  double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, reverse_ms{0.0}, endpoints_ms{0.0},
-    collision_ms{0.0}, strict_ms{0.0}, postprocess_ms{0.0};
+  double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, postprocess_ms{0.0};
 };
 
 // One instance per plugin, protected by its lifecycle/plan mutex.
@@ -95,20 +92,20 @@ private:
   {
     void clear() {c.clear();}
   };
-  struct CollisionCache
+  struct Record
   {
-    uint32_t rotation_known{0}, rotation_free{0};
-    uint16_t poses{0}, translations{0};
+    double g{std::numeric_limits<double>::infinity()};
+    size_t parent{0};
   };
   struct Workspace
   {
     size_t count{0};
     std::optional<Options> guidance_options;
-    std::vector<unsigned char> raw_costs, guidance, reverse_state;
-    std::vector<double> travel, lower_bound;
-    std::vector<int> reverse_parent;
-    std::vector<CollisionCache> collision;
-    Queue reverse_open, open;
+    std::vector<unsigned char> raw_costs, guidance;
+    std::vector<double> travel;
+    std::vector<Record> grid_records;
+    std::unordered_map<size_t, Record> heading_records;
+    Queue open;
   };
   VoronoiField field_;
   Workspace workspace_;

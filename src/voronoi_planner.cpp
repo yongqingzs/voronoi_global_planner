@@ -228,18 +228,14 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
     published_revision_ = field.revision();
   }
   RCLCPP_INFO(node->get_logger(),
-    "%s: expanded=%zu distance_expanded=%zu raw=%zu output=%zu rounded=%zu rebuild=%s tolerance=%s fallback=%s grid_candidate=%s candidates=%zu start_connections=%zu goal_connections=%zu "
-    "guidance_rebuild=%s snapshot_ms=%.3f field_ms=%.3f guidance_ms=%.3f reverse_ms=%.3f "
-    "endpoints_ms=%.3f strict_ms=%.3f postprocess_ms=%.3f collision_ms=%.3f "
-    "grid_expanded=%zu grid_search_ms=%.3f",
-    name_.c_str(), result.expanded, result.distance_expanded,
-    result.raw_points, result.points.size(), result.rounded_corners,
+    "%s: raw=%zu output=%zu rounded=%zu rebuild=%s tolerance=%s fallback=%s "
+    "guidance_rebuild=%s snapshot_ms=%.3f field_ms=%.3f guidance_ms=%.3f "
+    "grid_expanded=%zu grid_search_ms=%.3f postprocess_ms=%.3f",
+    name_.c_str(), result.raw_points, result.points.size(), result.rounded_corners,
     result.field_rebuilt ? "true" : "false", result.used_tolerance ? "true" : "false",
-    result.used_fallback ? "true" : "false", result.used_grid_candidate ? "true" : "false",
-    result.grid_candidates, result.start_connections, result.goal_connections,
-    result.guidance_rebuilt ? "true" : "false", snapshot_ms, result.field_ms, result.guidance_ms,
-    result.reverse_ms, result.endpoints_ms, result.strict_ms, result.postprocess_ms,
-    result.collision_ms, result.grid_expanded, result.grid_search_ms);
+    result.used_fallback ? "true" : "false", result.guidance_rebuilt ? "true" : "false",
+    snapshot_ms, result.field_ms, result.guidance_ms, result.grid_expanded, result.grid_search_ms,
+    result.postprocess_ms);
   return path;
 }
 }  // namespace voronoi_global_planner
