@@ -274,8 +274,17 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
   unsigned int x, y;
   ASSERT_TRUE(map.worldToMap(overlap.x, overlap.y, x, y));
   ASSERT_LT(map.getCost(x, y), 253);
-  EXPECT_THROW(planner.plan(map, footprint, overlap, yaw, goal, 0, o),
-    nav2_core::NoValidPathCouldBeFound);
+  const auto expect_raw_fallback = [&](const Options & options) {
+      const auto fallback = planner.plan(map, footprint, overlap, yaw, goal, 0, options);
+      EXPECT_TRUE(fallback.used_fallback);
+      EXPECT_FALSE(fallback.start_footprint_fallback_reason.empty());
+      EXPECT_EQ(fallback.points.size(), fallback.raw_points);
+      ASSERT_GT(fallback.points.size(), 1u);
+      EXPECT_DOUBLE_EQ(fallback.points.front().y, overlap.y);
+      EXPECT_DOUBLE_EQ(fallback.points.back().x, goal.x);
+      EXPECT_DOUBLE_EQ(fallback.points.back().y, goal.y);
+    };
+  expect_raw_fallback(o);
 
   for (unsigned char cost : {254, 255}) {
     map.setCost(x, y, cost);
@@ -283,8 +292,7 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
   }
   auto allow_unknown = o;
   allow_unknown.allow_unknown = true;
-  EXPECT_THROW(planner.plan(map, footprint, overlap, yaw, goal, 0, allow_unknown),
-    nav2_core::NoValidPathCouldBeFound);
+  expect_raw_fallback(allow_unknown);
 }
 
 TEST(VoronoiPlanner, SoftBlockedStartCanConnectToTraversableGrid)

@@ -390,6 +390,19 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     return result;
   }
   const std::string raw_failure = safety.lastFailure();
+  // Every continuous candidate starts at the same pose. Keep the grid path
+  // when only the centerline can be validated after a start footprint overlap.
+  if (terminal != root && safety.footprintOverlapsObstacle(start, start_yaw) &&
+    safety.validCenterPath(raw))
+  {
+    check();
+    result.final_yaw = final_yaw(raw);
+    result.points = std::move(raw);
+    result.used_fallback = true;
+    result.postprocess_ms = elapsedMs(post_started);
+    result.start_footprint_fallback_reason = safety.lastFailure();
+    return result;
+  }
 
   // If the guided route is infeasible, test continuous connections using the real
   // costmap. Prefer the simplest connection and check the heading of each actual leg.

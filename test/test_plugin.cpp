@@ -58,6 +58,14 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     map->setCost(x, y, 254);
     EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::StartOccupied);
     map->setCost(x, y, 0);
+    map->setCost(x - 1, y, 254);
+    for (int i = 0; i < 2; ++i) {
+      const auto fallback = plugin->createPlan(start, goal, {});
+      ASSERT_GT(fallback.poses.size(), 2u);
+      EXPECT_DOUBLE_EQ(fallback.poses.front().pose.position.x, start.pose.position.x);
+      EXPECT_DOUBLE_EQ(fallback.poses.back().pose.position.x, goal.pose.position.x);
+    }
+    map->setCost(x - 1, y, 0);
     EXPECT_THROW(plugin->createPlan(start, goal, [] {return true;}), nav2_core::PlannerCancelled);
     goal.header.frame_id = "odom";
     EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::PlannerTFError);

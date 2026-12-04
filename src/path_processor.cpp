@@ -219,8 +219,15 @@ bool PathProcessor::validSweptPose(Point p, double yaw) const
   return validPose(p, yaw, step_ * 0.5);
 }
 
+bool PathProcessor::footprintOverlapsObstacle(Point p, double yaw) const
+{
+  bool footprint_overlap = false;
+  validPose(p, yaw, 0.0, {}, &footprint_overlap);
+  return footprint_overlap;
+}
+
 bool PathProcessor::validPose(Point p, double yaw, double sweep_margin,
-  std::optional<size_t> start_cell) const
+  std::optional<size_t> start_cell, bool * footprint_overlap) const
 {
   checkCancel();
   if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(yaw)) {return false;}
@@ -265,6 +272,7 @@ bool PathProcessor::validPose(Point p, double yaw, double sweep_margin,
           ox + (x + 0.5) * resolution, oy + (y + 0.5) * resolution,
           resolution * 0.5 + margin))
       {
+        if (footprint_overlap) {*footprint_overlap = true;}
         last_failure_ = "footprint overlaps blocked cell (" + std::to_string(x) + "," +
           std::to_string(y) + ") cost=" + std::to_string(map_.getCost(x, y)) +
           " at pose (" + std::to_string(p.x) + "," + std::to_string(p.y) +
@@ -320,6 +328,11 @@ bool PathProcessor::validPath(const std::vector<Point> & path,
   double start_yaw, double final_yaw) const
 {
   return validPath(path, start_yaw, final_yaw, {});
+}
+
+bool PathProcessor::validCenterPath(const std::vector<Point> & path) const
+{
+  return !path.empty() && metrics(path).valid;
 }
 
 bool PathProcessor::validStartEscape(const std::vector<Point> & path,

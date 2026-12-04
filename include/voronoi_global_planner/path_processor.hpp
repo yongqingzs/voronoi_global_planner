@@ -55,8 +55,10 @@ public:
   PathProcessingResult process(const std::vector<Point> & input, double start_yaw,
     double final_yaw, bool escape_start_cell = false);
   bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
+  bool validCenterPath(const std::vector<Point> & path) const;
   bool validStartEscape(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
   bool validPose(Point p, double yaw) const;
+  bool footprintOverlapsObstacle(Point p, double yaw) const;
   bool validStartPose(Point p, double yaw) const;
   bool validSweptPose(Point p, double yaw) const;
   const std::string & lastFailure() const {return last_failure_;}
@@ -77,7 +79,7 @@ private:
   void checkDeadline() const;
   bool blocked(unsigned char cost) const;
   bool validPose(Point p, double yaw, double sweep_margin,
-    std::optional<size_t> start_cell = {}) const;
+    std::optional<size_t> start_cell = {}, bool * footprint_overlap = nullptr) const;
   bool validRotation(Point p, double from, double to, bool refine = false,
     std::optional<size_t> start_cell = {}) const;
   bool validSegment(Point a, Point b, bool refine = false,
