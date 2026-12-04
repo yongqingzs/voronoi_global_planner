@@ -63,7 +63,9 @@ TEST(VoronoiField, ExactDistancesMatchBruteForceAndSkeletonCentersCorridor)
     for (int x = 0; x < 31; ++x) {
       double expected = std::numeric_limits<double>::infinity();
       for (const auto & p : sites) {expected = std::min(expected, std::hypot(x - p.x, y - p.y));}
-      EXPECT_NEAR(field.obstacleDistance(y * 31 + x), expected * 0.1, 1e-12);
+      const double actual = field.obstacleDistance(y * 31 + x);
+      EXPECT_LE(actual, expected * 0.1);
+      EXPECT_NEAR(actual, expected * 0.1, expected * 0.1 * std::numeric_limits<float>::epsilon());
     }
   }
   Costmap2D corridor(100, 21, 0.1, 0, 0);
@@ -436,9 +438,31 @@ TEST(VoronoiPlanner, GuidanceCacheTracksSoftCostsOptionsAndCanceledBuilds)
   // Cancel partway through recalculation, then retry on the same snapshot/options.
   o.clearance_weight += 1.0;
   int checks = 0;
-  EXPECT_THROW(run([&] {return ++checks == 54;}), nav2_core::PlannerCancelled);
+  EXPECT_THROW(run([&] {return ++checks == 3;}), nav2_core::PlannerCancelled);
   EXPECT_TRUE(run().guidance_rebuilt);
   EXPECT_FALSE(run().guidance_rebuilt);
+}
+
+TEST(VoronoiPlanner, EqualCostBytesCannotHideFieldChanges)
+{
+  Costmap2D map(80, 50, 0.1, 0, 0);
+  map.setCost(25, 40, 255);
+  Planner planner;
+  auto o = options();
+  const auto run = [&](double offset = 0.0) {
+      return planner.plan(map, rectangle(), {1 + offset, 1}, 0, {6 + offset, 3}, 0, o);
+    };
+  EXPECT_TRUE(run().field_rebuilt);
+  EXPECT_FALSE(run().field_rebuilt);
+  o.allow_unknown = true;
+  EXPECT_TRUE(run().field_rebuilt);
+  EXPECT_FALSE(run().field_rebuilt);
+
+  map.updateOrigin(0.5, 0.0);
+  map.setCost(25, 40, 255);
+  map.setCost(20, 40, 0);
+  EXPECT_TRUE(run(0.5).field_rebuilt);
+  EXPECT_FALSE(run(0.5).field_rebuilt);
 }
 
 TEST(VoronoiPlanner, ExactEndpointsDoNotRequireDiagonalCellCenterSnaps)

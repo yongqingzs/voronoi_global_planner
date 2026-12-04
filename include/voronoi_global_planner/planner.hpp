@@ -2,6 +2,7 @@
 #ifndef VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 #define VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -22,17 +23,20 @@ class VoronoiField
 public:
   bool update(const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
     const Check & check = {});
-  double obstacleDistance(size_t cell) const {return obstacle_distance_.at(cell);}
-  double skeletonDistance(size_t cell) const {return skeleton_distance_.at(cell);}
+  double obstacleDistance(size_t cell) const {return obstacle_distance_.at(cell) * resolution_;}
+  double skeletonDistance(size_t cell) const {return skeleton_distance_.at(cell) * resolution_;}
   double clearance(size_t cell) const;
   const std::vector<unsigned char> & skeleton() const {return skeleton_;}
   size_t revision() const {return revision_;}
 
 private:
+  friend class Planner;
+  bool matchesGeometry(const nav2_costmap_2d::Costmap2D & map) const;
   unsigned int width_{0}, height_{0};
   double resolution_{0.0}, origin_x_{0.0}, origin_y_{0.0};
   std::vector<unsigned char> occupied_, skeleton_;
-  std::vector<double> obstacle_distance_, skeleton_distance_;
+  // Store distances in cells so the map resolution can retain its double range.
+  std::vector<float> obstacle_distance_, skeleton_distance_;
   size_t revision_{0};
 };
 
@@ -102,9 +106,10 @@ private:
     size_t count{0};
     std::optional<Options> guidance_options;
     std::vector<unsigned char> raw_costs, guidance;
-    std::vector<double> travel;
-    std::vector<Record> grid_records;
-    std::unordered_map<size_t, Record> heading_records;
+    std::vector<float> travel;
+    std::vector<float> grid_costs;
+    std::vector<uint32_t> grid_parents;
+    std::unordered_map<size_t, Record> sparse_costs;
     Queue open;
   };
   VoronoiField field_;

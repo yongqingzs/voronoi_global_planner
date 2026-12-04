@@ -99,9 +99,17 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     work = Workspace{};
     work.count = count;
   }
+  const auto * costs = map.getCharMap();
+  bool same_costs;
   {
     const Timer timer{result.field_ms};
-    result.field_rebuilt = field_.update(map, o.allow_unknown, check);
+    // The guidance snapshot was committed with a valid field. Equal raw costs
+    // and the same unknown policy also imply an equal occupancy mask.
+    same_costs = work.guidance_options && field_.matchesGeometry(map) &&
+      std::equal(work.raw_costs.begin(), work.raw_costs.end(), costs);
+    if (!same_costs || work.guidance_options->allow_unknown != o.allow_unknown) {
+      result.field_rebuilt = field_.update(map, o.allow_unknown, check);
+    }
     if (result.field_rebuilt) {work.guidance_options.reset();}
   }
   unsigned int sx, sy, gx, gy;
@@ -115,7 +123,6 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   safety_options.allow_unknown = o.allow_unknown;
   safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
   const size_t start_cell = size_t(sy) * w + sx, goal_cell = size_t(gy) * w + gx;
-  const auto * costs = map.getCharMap();
   const auto traversable = [&](size_t cell) {
       const auto cost = costs[cell];
       return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
@@ -157,6 +164,9 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // Store the same field as costs for postprocessing so shortcuts retain the
   // corridor preference even on maps without an InflationLayer.
   const double total_weight = o.cost_travel_multiplier + o.voronoi_weight + o.clearance_weight;
+  // Rescale only exceptionally large penalties before storing them in float.
+  const double penalty_scale = std::max(
+    1.0, total_weight / std::numeric_limits<float>::max() * 2.0);
   auto & travel = work.travel;
   auto & guidance = work.guidance;
   {
@@ -168,12 +178,12 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       cached->voronoi_weight != o.voronoi_weight || cached->clearance_weight != o.clearance_weight ||
       cached->influence_distance != o.influence_distance ||
       cached->preferred_clearance != o.preferred_clearance ||
-      !std::equal(work.raw_costs.begin(), work.raw_costs.end(), costs))
+      !same_costs)
     {
       work.guidance_options.reset();  // A canceled build cannot be reused.
       work.raw_costs.assign(costs, costs + count);
       guidance.assign(costs, costs + count);
-      travel.assign(count, 1.0);
+      travel.assign(count, 0.0f);
       for (size_t i = 0; i < count; ++i) {
         if ((i & 1023u) == 0) {check();}
         const auto cost = costs[i];
@@ -186,10 +196,11 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         const double normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0 : cost / 252.0;
         const double penalty = o.cost_travel_multiplier * normalized +
           o.voronoi_weight * axis * envelope + o.clearance_weight * proximity;
-        travel[i] += penalty;
+        travel[i] = static_cast<float>(penalty / penalty_scale);
         if (cost != nav2_costmap_2d::NO_INFORMATION && total_weight > 0.0) {
           guidance[i] = static_cast<unsigned char>(std::clamp(
-              std::lround(252.0 * penalty / total_weight), 0l, long(safety_options.max_center_cost)));
+              std::lround(penalty_scale == 1.0 ?
+                252.0 * penalty / total_weight : 252.0 * (penalty / total_weight)), 0l, long(safety_options.max_center_cost)));
         }
       }
       work.guidance_options = o;
@@ -208,28 +219,36 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // Both search modes use the same center-cell connectivity as Smac2D.
   // Tracking arrival directions adds a soft turn cost to the same graph.
   const bool track_heading = !o.try_grid_path_first && o.turn_penalty > 0.0;
+  // Sparse double records also handle scales outside the dense float range.
+  const bool sparse_records = track_heading ||
+    cardinal_step < std::numeric_limits<float>::min() ||
+    diagonal_step * (1.0 + total_weight) * o.max_iterations >
+    std::numeric_limits<float>::max() / 2.0;
   const size_t stride = track_heading ? kDx.size() : 1;
   const size_t root = start_cell * stride;
   auto & open = work.open;
   open.clear();
-  auto & grid_records = work.grid_records;
-  auto & heading_records = work.heading_records;
-  if (track_heading) {
-    heading_records.clear();
+  auto & grid_costs = work.grid_costs;
+  auto & grid_parents = work.grid_parents;
+  auto & sparse_costs = work.sparse_costs;
+  if (sparse_records) {
+    sparse_costs.clear();
   } else {
-    grid_records.assign(count, Record{});
+    grid_costs.assign(count, std::numeric_limits<float>::infinity());
+    grid_parents.resize(count);
   }
-  const auto record = [&](size_t state) -> const Record & {
-      if (!track_heading) {return grid_records[state];}
-      const auto existing = heading_records.find(state);
-      static const Record unvisited;
-      return existing == heading_records.end() ? unvisited : existing->second;
+  const auto recorded_cost = [&](size_t state) {
+      if (!sparse_records) {return double(grid_costs[state]);}
+      const auto existing = sparse_costs.find(state);
+      return existing == sparse_costs.end() ? kInfinity : existing->second.g;
     };
   const auto enqueue = [&](size_t state, double g, size_t parent) {
-      if (track_heading) {
-        heading_records.insert_or_assign(state, Record{g, parent});
+      if (sparse_records) {
+        sparse_costs.insert_or_assign(state, Record{g, parent});
       } else {
-        grid_records[state] = Record{g, parent};
+        grid_costs[state] = static_cast<float>(g);
+        // Field validation bounds the number of cells below INT_MAX.
+        grid_parents[state] = static_cast<uint32_t>(parent);
       }
       open.push({g + estimate(state / stride), g, state});
     };
@@ -244,7 +263,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     check();
     const auto current = open.top();
     open.pop();
-    if (current.g != record(current.state).g) {continue;}
+    const double queued_cost = sparse_records ? current.g : double(static_cast<float>(current.g));
+    if (queued_cost != recorded_cost(current.state)) {continue;}
     const size_t cell = current.state / stride;
     ++result.grid_expanded;
     if (cell == goal_cell && goal_traversable) {
@@ -278,12 +298,16 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       if (next == start_cell || !traversable(next)) {continue;}
       const size_t state = next * stride + (track_heading ? dir : 0);
       const double step = kDx[dir] && kDy[dir] ? diagonal_step : cardinal_step;
-      double candidate = current.g + step * (travel[cell] + travel[next]) * 0.5;
+      const double average_penalty = (double(travel[cell]) + travel[next]) * 0.5;
+      double candidate = current.g + step * (1.0 + average_penalty * penalty_scale);
       if (track_heading) {
         const double turn = std::remainder(dir * kPi / 4.0 - incoming, 2.0 * kPi);
         candidate += o.turn_penalty * std::abs(turn);
       }
-      if (candidate < record(state).g) {enqueue(state, candidate, current.state);}
+      // Compare at the stored precision. The queue carries the unrounded
+      // cost so long routes do not accumulate float rounding at every step.
+      const double stored_cost = sparse_records ? candidate : double(static_cast<float>(candidate));
+      if (stored_cost < recorded_cost(state)) {enqueue(state, candidate, current.state);}
     }
   }
   result.grid_search_ms = elapsedMs(search_started);
@@ -298,7 +322,9 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // Use the searched cell centers so an off-center input pose cannot bend an
   // edge through an unsearched cell. Exact poses connect inside their own cells.
   std::vector<Point> raw;
-  for (size_t state = terminal; ; state = record(state).parent) {
+  for (size_t state = terminal; ;
+    state = sparse_records ? sparse_costs.at(state).parent : grid_parents[state])
+  {
     check();
     if (state == root && (escape_start_cell || terminal == root)) {break;}
     raw.push_back(center(state / stride));
