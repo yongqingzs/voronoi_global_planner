@@ -48,10 +48,7 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     ASSERT_TRUE(node->set_parameters_atomically(
       {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("GridBased.voronoi_weight", 5.0),
         rclcpp::Parameter("GridBased.clearance_weight", 3.0)}).successful);
-    const auto fallback = plugin->createPlan(start, goal, {});
-    ASSERT_FALSE(fallback.poses.empty());
-    EXPECT_DOUBLE_EQ(fallback.poses.front().pose.position.x, start.pose.position.x);
-    EXPECT_DOUBLE_EQ(fallback.poses.back().pose.position.x, goal.pose.position.x);
+    EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::NoValidPathCouldBeFound);
     ASSERT_TRUE(node->set_parameter(rclcpp::Parameter(clearance, 0.0)).successful);
     unsigned int x, y;
     auto * map = map_ros->getCostmap();

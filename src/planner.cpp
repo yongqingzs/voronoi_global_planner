@@ -129,6 +129,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
             "Voronoi start center is blocked: cost=" + std::to_string(start_cost));
   }
   const bool escape_start_cell = !traversable(start_cell);
+  const bool escape_post_start = escape_start_cell ||
+    (start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost);
   const bool goal_traversable = traversable(goal_cell);
   if (!goal_traversable && o.tolerance == 0.0) {
     throw nav2_core::GoalOccupied("Voronoi goal center is blocked");
@@ -137,6 +139,11 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     result.points = {start};
     result.final_yaw = o.use_final_approach_orientation ? start_yaw : goal_yaw;
     result.raw_points = 1;
+    PathProcessor safety(map, footprint, safety_options, guarded_cancel);
+    if (!safety.validPath(result.points, start_yaw, result.final_yaw)) {
+      throw nav2_core::NoValidPathCouldBeFound(
+              "In-place goal orientation is infeasible: " + safety.lastFailure());
+    }
     check();
     return result;
   }
@@ -316,15 +323,28 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       return heading(points[points.size() - 2], points.back());
     };
   result.raw_points = raw.size();
-  result.final_yaw = final_yaw(raw);
 
   const auto post_started = Clock::now();
+  PathProcessor safety(map, footprint, safety_options, guarded_cancel);
+  const auto accept = [&](std::vector<Point> points, size_t rounded_corners, bool fallback) {
+      const double yaw = final_yaw(points);
+      const bool valid = escape_post_start ?
+        safety.validStartEscape(points, start_yaw, yaw) : safety.validPath(points, start_yaw, yaw);
+      if (valid) {
+        check();
+        result.points = std::move(points);
+        result.final_yaw = yaw;
+        result.rounded_corners = rounded_corners;
+        result.used_fallback = fallback;
+        result.postprocess_ms = elapsedMs(post_started);
+      }
+      return valid;
+    };
+  std::string post_failure;
   try {
     auto post_options = safety_options;
     post_options.cost_travel_multiplier = total_weight;
     PathProcessor post(map, footprint, post_options, guarded_cancel, guidance);
-    const bool escape_post_start = escape_start_cell ||
-      (start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > post_options.max_center_cost);
     // The optimizer checks continuous connections, so it can bypass the
     // short cell-center detours at the exact start and goal.
     auto input = raw;
@@ -333,29 +353,46 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       input.erase(input.end() - 2);
     }
     auto processed = post.process(input, start_yaw, final_yaw(input), escape_post_start);
-    const double processed_yaw = final_yaw(processed.points);
-    if (!processed.used_fallback) {
-      PathProcessor safety(map, footprint, safety_options, guarded_cancel);
-      const bool valid = escape_post_start ?
-        safety.validStartEscape(processed.points, start_yaw, processed_yaw) :
-        safety.validPath(processed.points, start_yaw, processed_yaw);
-      if (valid) {
-        result.points = std::move(processed.points);
-        result.rounded_corners = processed.rounded_corners;
-        result.final_yaw = processed_yaw;
-      }
+    if (accept(std::move(processed.points), processed.rounded_corners, processed.used_fallback)) {
+      return result;
     }
-  } catch (const nav2_core::NoValidPathCouldBeFound &) {
-    // The grid path remains available when footprint checks reject the optimization.
-  } catch (const nav2_core::PlannerTimedOut &) {
-    // The grid search already completed within its budget.
+    post_failure = safety.lastFailure();
+  } catch (const nav2_core::NoValidPathCouldBeFound & e) {
+    post_failure = e.what();
   }
-  result.postprocess_ms = elapsedMs(post_started);
-  check_cancel();
-  if (result.points.empty()) {
-    result.points = std::move(raw);
-    result.used_fallback = true;
+  if (accept(raw, 0, true)) {
+    return result;
   }
-  return result;
+  const std::string raw_failure = safety.lastFailure();
+
+  // If the guided route is infeasible, test continuous connections using the real
+  // costmap. Prefer the simplest connection and check the heading of each actual leg.
+  const Point endpoint = raw.back();
+  const double limit = safety_options.max_shortcut_length;
+  const auto try_connection = [&](const std::vector<Point> & points) {
+      return accept(safety.resample(points), 0, false);
+    };
+  const double direct_length = distance(start, endpoint);
+  if (direct_length <= limit && try_connection({start, endpoint})) {
+    return result;
+  }
+  constexpr size_t max_waypoints = 8;
+  const size_t candidates = std::min(max_waypoints, raw.size() > 2 ? raw.size() - 2 : 0);
+  for (size_t i = 1; i <= candidates; ++i) {
+    const Point waypoint = raw[i * (raw.size() - 1) / (candidates + 1)];
+    const double projection =
+      (waypoint.x - start.x) * (endpoint.x - start.x) +
+      (waypoint.y - start.y) * (endpoint.y - start.y);
+    if (projection > 0.0 && projection < direct_length * direct_length &&
+      distance(start, waypoint) <= limit && distance(waypoint, endpoint) <= limit &&
+      try_connection({start, waypoint, endpoint}))
+    {
+      return result;
+    }
+  }
+  check();
+  throw nav2_core::NoValidPathCouldBeFound(
+          "Voronoi postprocessing failed (" + post_failure + "); grid path failed (" +
+          raw_failure + "); no valid continuous connection");
 }
 }  // namespace voronoi_global_planner

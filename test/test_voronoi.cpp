@@ -163,15 +163,43 @@ TEST(VoronoiPlanner, LongRectanglePassesNarrowCorridorWithoutCircumscribedCircle
   const auto result = planner.plan(map, footprint, {1.05, 1.45}, 0, {5.55, 1.45}, 0, o);
   expectSafe(map, footprint, o, result);
   const double requested_yaw = 1.57079632679;
-  const auto fallback = planner.plan(map, footprint, {1.05, 1.45}, 0,
-    {5.55, 1.45}, requested_yaw, o);
-  EXPECT_TRUE(fallback.used_fallback);
-  EXPECT_DOUBLE_EQ(fallback.points.back().x, 5.55);
-  EXPECT_DOUBLE_EQ(fallback.final_yaw, requested_yaw);
+  EXPECT_THROW(planner.plan(map, footprint, {1.05, 1.45}, 0,
+    {5.55, 1.45}, requested_yaw, o), nav2_core::NoValidPathCouldBeFound);
+  EXPECT_THROW(planner.plan(map, footprint, {1.05, 1.45}, 0,
+    {1.05, 1.45}, requested_yaw, o), nav2_core::NoValidPathCouldBeFound);
   o.use_final_approach_orientation = true;
   const auto approach = planner.plan(map, footprint, {1.05, 1.45}, 0, {5.55, 1.45}, 1.57079632679, o);
   EXPECT_NEAR(approach.final_yaw, 0, 1e-7);
   expectSafe(map, footprint, o, approach);
+}
+
+TEST(VoronoiPlanner, OffGridEndpointsConnectWithoutTurningIntoNarrowAisleWalls)
+{
+  const double resolution = static_cast<double>(0.1f);
+  Costmap2D map(250, 150, resolution, 0, 0);
+  const unsigned char aisle_costs[] = {253, 253, 240, 178, 132, 97, 132, 178, 240, 253, 253};
+  for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+      map.setCost(x, y, y >= 65 && y <= 75 ? aisle_costs[y - 65] : 254);
+    }
+  }
+  Planner planner;
+  auto o = options();
+  o.straightening.min_clearance = 0.02;
+  const auto footprint = rectangle(0.55, 0.285);
+  const Point start{7.0, 6.93}, goal{17.0, 7.13};
+  for (int peak : {30, 5}) {
+    o.straightening.peak_cost_tolerance = peak;
+    const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+    expectSafe(map, footprint, o, result);
+    ASSERT_FALSE(result.used_fallback);
+    ASSERT_GT(result.points.size(), 1u);
+    EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
+    EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+    EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+    EXPECT_GT(result.points[1].x, start.x);
+    EXPECT_NEAR(result.points[1].y - start.y, 0.02 * (result.points[1].x - start.x), 1e-9);
+  }
 }
 
 TEST(VoronoiPlanner, UnknownWallPolicyAppliesToFullFootprint)
@@ -203,7 +231,7 @@ TEST(VoronoiPlanner, SlantedCorridorUsesValidatedContinuousShortcut)
   expectSafe(map, footprint, o, result, yaw);
 }
 
-TEST(VoronoiPlanner, DiagonalNeighborsUseSmac2DCenterCellRules)
+TEST(VoronoiPlanner, DiagonalGridConnectionCannotBypassFootprintValidation)
 {
   Costmap2D map(6, 6, 0.1, 0, 0, 254);
   map.setCost(2, 2, 0);
@@ -212,10 +240,8 @@ TEST(VoronoiPlanner, DiagonalNeighborsUseSmac2DCenterCellRules)
   auto o = options();
   for (bool grid_first : {true, false}) {
     o.try_grid_path_first = grid_first;
-    const auto result = planner.plan(map, rectangle(), {0.25, 0.25}, 0, {0.35, 0.35}, 0, o);
-    EXPECT_TRUE(result.used_fallback);
-    ASSERT_EQ(result.points.size(), 2u);
-    EXPECT_DOUBLE_EQ(result.points.back().x, 0.35);
+    EXPECT_THROW(planner.plan(map, rectangle(), {0.25, 0.25}, 0, {0.35, 0.35}, 0, o),
+      nav2_core::NoValidPathCouldBeFound);
   }
 }
 
@@ -246,10 +272,8 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
   unsigned int x, y;
   ASSERT_TRUE(map.worldToMap(overlap.x, overlap.y, x, y));
   ASSERT_LT(map.getCost(x, y), 253);
-  const auto fallback = planner.plan(map, footprint, overlap, yaw, goal, 0, o);
-  EXPECT_TRUE(fallback.used_fallback);
-  EXPECT_DOUBLE_EQ(fallback.points.front().y, overlap.y);
-  EXPECT_DOUBLE_EQ(fallback.points.back().y, goal.y);
+  EXPECT_THROW(planner.plan(map, footprint, overlap, yaw, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
 
   for (unsigned char cost : {254, 255}) {
     map.setCost(x, y, cost);
@@ -257,7 +281,8 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
   }
   auto allow_unknown = o;
   allow_unknown.allow_unknown = true;
-  EXPECT_TRUE(planner.plan(map, footprint, overlap, yaw, goal, 0, allow_unknown).used_fallback);
+  EXPECT_THROW(planner.plan(map, footprint, overlap, yaw, goal, 0, allow_unknown),
+    nav2_core::NoValidPathCouldBeFound);
 }
 
 TEST(VoronoiPlanner, SoftBlockedStartCanConnectToTraversableGrid)
@@ -294,9 +319,8 @@ TEST(VoronoiPlanner, SoftBlockedStartCanConnectToTraversableGrid)
 
   map.setCost(x + 1, y, 254);  // Lethal cell intersects the footprint at the original pose.
   map.setCost(x + 1, y + 1, 150);
-  const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
-  EXPECT_TRUE(result.used_fallback);
-  EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
 }
 
 TEST(VoronoiPlanner, GoalToleranceReturnsAReachableNearbyCell)
@@ -329,17 +353,20 @@ TEST(VoronoiPlanner, HighCostRegionAndAlternateTopologyRemainAvailable)
   for (const auto & p : result.points) {
     unsigned x, y; ASSERT_TRUE(map.worldToMap(p.x, p.y, x, y)); EXPECT_LT(map.getCost(x, y), 240);
   }
-  // Obstacle island has a path on either side; close the chosen side and replan.
-  for (unsigned y = 16; y < 36; ++y) {
-    for (unsigned x = 30; x < 50; ++x) {map.setCost(x, y, 254);}
+  // Give the obstacle island an inscribed inflation band so the center-cell search
+  // leaves room for the footprint. Close the chosen side and check the other route.
+  for (unsigned y = 14; y < 38; ++y) {
+    for (unsigned x = 28; x < 52; ++x) {
+      map.setCost(x, y, x >= 30 && x < 50 && y >= 16 && y < 36 ? 254 : 253);
+    }
   }
   result = planner.plan(map, rectangle(), {1.05, 2.55}, 0, {6.55, 2.55}, 0, o);
-  ASSERT_FALSE(result.points.empty());
+  expectSafe(map, rectangle(), o, result);
   bool below = false;
   for (const auto & p : result.points) {below = below || (p.x > 3 && p.x < 5 && p.y < 1.6);}
   for (unsigned y = below ? 0 : 36; y < (below ? 16u : 55u); ++y) {map.setCost(40, y, 254);}
   const auto rerouted = planner.plan(map, rectangle(), {1.05, 2.55}, 0, {6.55, 2.55}, 0, o);
-  ASSERT_FALSE(rerouted.points.empty());
+  expectSafe(map, rectangle(), o, rerouted);
   for (const auto & p : rerouted.points) {
     if (p.x > 3.8 && p.x < 4.2) {EXPECT_TRUE(below ? p.y > 3.6 : p.y < 1.6);}
   }
