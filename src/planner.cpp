@@ -351,22 +351,6 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   result.raw_points = raw.size();
 
   const auto post_started = Clock::now();
-  PathProcessor safety(map, footprint, safety_options, guarded_cancel);
-  const auto accept = [&](std::vector<Point> points, size_t rounded_corners, bool fallback) {
-      const double yaw = final_yaw(points);
-      const bool valid = escape_post_start ?
-        safety.validStartEscape(points, start_yaw, yaw) : safety.validPath(points, start_yaw, yaw);
-      if (valid) {
-        check();
-        result.points = std::move(points);
-        result.final_yaw = yaw;
-        result.rounded_corners = rounded_corners;
-        result.used_fallback = fallback;
-        result.postprocess_ms = elapsedMs(post_started);
-      }
-      return valid;
-    };
-  std::string post_failure;
   try {
     auto post_options = safety_options;
     post_options.cost_travel_multiplier = total_weight;
@@ -379,59 +363,33 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       input.erase(input.end() - 2);
     }
     auto processed = post.process(input, start_yaw, final_yaw(input), escape_post_start);
-    if (accept(std::move(processed.points), processed.rounded_corners, processed.used_fallback)) {
-      return result;
+    if (processed.used_fallback) {
+      result.fallback_reason = "straightening returned a fallback path";
+    } else {
+      PathProcessor safety(map, footprint, safety_options, guarded_cancel);
+      const double yaw = final_yaw(processed.points);
+      const bool valid = escape_post_start ?
+        safety.validStartEscape(processed.points, start_yaw, yaw) :
+        safety.validPath(processed.points, start_yaw, yaw);
+      if (valid) {
+        check();
+        result.points = std::move(processed.points);
+        result.final_yaw = yaw;
+        result.rounded_corners = processed.rounded_corners;
+        result.postprocess_ms = elapsedMs(post_started);
+        return result;
+      }
+      result.fallback_reason = safety.lastFailure();
     }
-    post_failure = safety.lastFailure();
   } catch (const nav2_core::NoValidPathCouldBeFound & e) {
-    post_failure = e.what();
-  }
-  if (accept(raw, 0, true)) {
-    return result;
-  }
-  const std::string raw_failure = safety.lastFailure();
-  // Every continuous candidate starts at the same pose. Keep the grid path
-  // when only the centerline can be validated after a start footprint overlap.
-  if (terminal != root && safety.footprintOverlapsObstacle(start, start_yaw) &&
-    safety.validCenterPath(raw))
-  {
-    check();
-    result.final_yaw = final_yaw(raw);
-    result.points = std::move(raw);
-    result.used_fallback = true;
-    result.postprocess_ms = elapsedMs(post_started);
-    result.start_footprint_fallback_reason = safety.lastFailure();
-    return result;
+    result.fallback_reason = e.what();
   }
 
-  // If the guided route is infeasible, test continuous connections using the real
-  // costmap. Prefer the simplest connection and check the heading of each actual leg.
-  const Point endpoint = raw.back();
-  const double limit = safety_options.max_shortcut_length;
-  const auto try_connection = [&](const std::vector<Point> & points) {
-      return accept(safety.resample(points), 0, false);
-    };
-  const double direct_length = distance(start, endpoint);
-  if (direct_length <= limit && try_connection({start, endpoint})) {
-    return result;
-  }
-  constexpr size_t max_waypoints = 8;
-  const size_t candidates = std::min(max_waypoints, raw.size() > 2 ? raw.size() - 2 : 0);
-  for (size_t i = 1; i <= candidates; ++i) {
-    const Point waypoint = raw[i * (raw.size() - 1) / (candidates + 1)];
-    const double projection =
-      (waypoint.x - start.x) * (endpoint.x - start.x) +
-      (waypoint.y - start.y) * (endpoint.y - start.y);
-    if (projection > 0.0 && projection < direct_length * direct_length &&
-      distance(start, waypoint) <= limit && distance(waypoint, endpoint) <= limit &&
-      try_connection({start, waypoint, endpoint}))
-    {
-      return result;
-    }
-  }
   check();
-  throw nav2_core::NoValidPathCouldBeFound(
-          "Voronoi postprocessing failed (" + post_failure + "); grid path failed (" +
-          raw_failure + "); no valid continuous connection");
+  result.final_yaw = final_yaw(raw);
+  result.points = std::move(raw);
+  result.used_fallback = true;
+  result.postprocess_ms = elapsedMs(post_started);
+  return result;
 }
 }  // namespace voronoi_global_planner

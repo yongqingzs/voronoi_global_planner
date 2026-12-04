@@ -74,7 +74,7 @@ struct Result
   bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false};
   bool guidance_rebuilt{false};
   double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, postprocess_ms{0.0};
-  std::string start_footprint_fallback_reason;
+  std::string fallback_reason;
 };
 
 // One instance per plugin, protected by its lifecycle/plan mutex.

@@ -200,10 +200,10 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
   } catch (const std::invalid_argument & e) {
     throw nav2_core::PlannerException(e.what());
   }
-  if (!result.start_footprint_fallback_reason.empty()) {
+  if (result.used_fallback) {
     RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 10000,
-      "%s: keeping original Voronoi grid path (%zu poses) after start footprint check failed: %s",
-      name_.c_str(), result.points.size(), result.start_footprint_fallback_reason.c_str());
+      "%s: keeping original Voronoi grid path (%zu poses) after postprocessing failed: %s",
+      name_.c_str(), result.points.size(), result.fallback_reason.c_str());
   }
   nav_msgs::msg::Path path;
   path.header.frame_id = frame; path.header.stamp = node->now();
