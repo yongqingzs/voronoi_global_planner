@@ -12,6 +12,7 @@
 #include <utility>
 #include "nav2_core/planner_exceptions.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
+#include "voronoi_global_planner/start_escape.hpp"
 
 namespace voronoi_global_planner
 {
@@ -47,6 +48,9 @@ bool Planner::Entry::operator<(const Entry & other) const
 void Options::validate() const
 {
   straightening.validate();
+  if (!std::isfinite(start_escape.max_radius) || start_escape.max_radius < 0.0) {
+    throw std::invalid_argument("start_escape.max_radius must be finite and non-negative");
+  }
   const std::vector<double> nonnegative{tolerance, cost_travel_multiplier, voronoi_weight,
     clearance_weight, turn_penalty};
   for (double v : nonnegative) {
@@ -90,8 +94,43 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     throw nav2_core::PlannerException("Nonfinite start/goal pose");
   }
   // Validate geometry before worldToMap (which assumes a valid resolution).
+  VoronoiField::validateGeometry(map);
   Result result;
   const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
+  unsigned int sx, sy, gx, gy;
+  if (!map.worldToMap(start.x, start.y, sx, sy)) {
+    throw nav2_core::StartOutsideMapBounds("Voronoi start is outside the costmap");
+  }
+  const auto original_start = start;
+  auto start_cell = size_t(sy) * w + sx;
+  if (const auto escaped_cell = computeStartEscape(map, start, sx, sy, o, check)) {
+    start_cell = *escaped_cell;
+    map.mapToWorld(start_cell % w, start_cell / w, start.x, start.y);
+    result.escaped_start = start;
+  }
+  const auto prepend_escape = [&]() {
+      if (!result.escaped_start) {return;}
+      const double length = distance(original_start, start);
+      const double segments = std::max(1.0, std::ceil(length / o.straightening.output_spacing));
+      std::vector<Point> points;
+      if (segments >= static_cast<double>(points.max_size() - result.points.size())) {
+        throw nav2_core::PlannerException("Start escape connector exceeds maximum path size");
+      }
+      const auto steps = static_cast<size_t>(segments);
+      points.reserve(steps + result.points.size());
+      for (size_t i = 0; i < steps; ++i) {
+        check();
+        const double t = static_cast<double>(i) / steps;
+        points.push_back({
+          original_start.x + t * (start.x - original_start.x),
+          original_start.y + t * (start.y - original_start.y)});
+      }
+      points.insert(points.end(), result.points.begin(), result.points.end());
+      result.points = std::move(points);
+    };
+  if (!map.worldToMap(goal.x, goal.y, gx, gy)) {
+    throw nav2_core::GoalOutsideMapBounds("Voronoi goal is outside the costmap");
+  }
   const size_t count = size_t(w) * h;
   // Bound retained storage when switching between large and small maps.
   auto & work = workspace_;
@@ -112,32 +151,18 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     }
     if (result.field_rebuilt) {work.guidance_options.reset();}
   }
-  unsigned int sx, sy, gx, gy;
-  if (!map.worldToMap(start.x, start.y, sx, sy)) {
-    throw nav2_core::StartOutsideMapBounds("Voronoi start is outside the costmap");
-  }
-  if (!map.worldToMap(goal.x, goal.y, gx, gy)) {
-    throw nav2_core::GoalOutsideMapBounds("Voronoi goal is outside the costmap");
-  }
   auto safety_options = o.straightening;
   safety_options.allow_unknown = o.allow_unknown;
   safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
-  const size_t start_cell = size_t(sy) * w + sx, goal_cell = size_t(gy) * w + gx;
+  const size_t goal_cell = size_t(gy) * w + gx;
   const auto traversable = [&](size_t cell) {
       const auto cost = costs[cell];
       return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
              cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
     };
   const auto start_cost = costs[start_cell];
-  if (start_cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
-    (start_cost == nav2_costmap_2d::NO_INFORMATION && !o.allow_unknown))
-  {
-    throw nav2_core::StartOccupied(
-            "Voronoi start center is blocked: cost=" + std::to_string(start_cost));
-  }
-  const bool escape_start_cell = !traversable(start_cell);
-  const bool escape_post_start = escape_start_cell ||
-    (start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost);
+  const bool escape_post_start =
+    start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost;
   const bool goal_traversable = traversable(goal_cell);
   if (!goal_traversable && o.tolerance == 0.0) {
     throw nav2_core::GoalOccupied("Voronoi goal center is blocked");
@@ -151,6 +176,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       throw nav2_core::NoValidPathCouldBeFound(
               "In-place goal orientation is infeasible: " + safety.lastFailure());
     }
+    prepend_escape();
     check();
     return result;
   }
@@ -271,7 +297,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       terminal = current.state;
       break;
     }
-    if (o.tolerance > 0.0 && !(escape_start_cell && cell == start_cell)) {
+    if (o.tolerance > 0.0) {
       const double error = distance(current.state == root ? start : center(cell), goal);
       if (error <= o.tolerance + kEpsilon && error < best_error) {
         if (best == missing) {first_approach_expansion = result.grid_expanded;}
@@ -326,16 +352,15 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     state = sparse_records ? sparse_costs.at(state).parent : grid_parents[state])
   {
     check();
-    if (state == root && (escape_start_cell || terminal == root)) {break;}
+    if (state == root && terminal == root) {break;}
     raw.push_back(center(state / stride));
     if (state == root) {break;}
   }
   std::reverse(raw.begin(), raw.end());
-  const bool start_connector = !escape_start_cell && !raw.empty() &&
-    distance(raw.front(), start) >= kEpsilon;
+  const bool start_connector = !raw.empty() && distance(raw.front(), start) >= kEpsilon;
   const bool goal_connector = !result.used_tolerance &&
     (raw.empty() || distance(raw.back(), goal) >= kEpsilon);
-  if (raw.empty() || escape_start_cell || start_connector) {
+  if (raw.empty() || start_connector) {
     raw.insert(raw.begin(), start);
   } else {
     raw.front() = start;
@@ -372,11 +397,12 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         safety.validStartEscape(processed.points, start_yaw, yaw) :
         safety.validPath(processed.points, start_yaw, yaw);
       if (valid) {
-        check();
         result.points = std::move(processed.points);
         result.final_yaw = yaw;
         result.rounded_corners = processed.rounded_corners;
         result.postprocess_ms = elapsedMs(post_started);
+        prepend_escape();
+        check();
         return result;
       }
       result.fallback_reason = safety.lastFailure();
@@ -390,6 +416,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   result.points = std::move(raw);
   result.used_fallback = true;
   result.postprocess_ms = elapsedMs(post_started);
+  prepend_escape();
+  check();
   return result;
 }
 }  // namespace voronoi_global_planner

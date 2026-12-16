@@ -1,0 +1,16 @@
+// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+#ifndef VORONOI_GLOBAL_PLANNER__START_ESCAPE_HPP_
+#define VORONOI_GLOBAL_PLANNER__START_ESCAPE_HPP_
+
+#include "voronoi_global_planner/planner.hpp"
+
+namespace voronoi_global_planner
+{
+// The caller supplies a validated map and the cell containing start. Returns
+// the escape cell index for cost 253, or throws StartOccupied for a blocked start.
+std::optional<unsigned int> computeStartEscape(
+  const nav2_costmap_2d::Costmap2D & map, Point start, unsigned int sx, unsigned int sy,
+  const Options & options, const Check & check);
+}  // namespace voronoi_global_planner
+
+#endif  // VORONOI_GLOBAL_PLANNER__START_ESCAPE_HPP_

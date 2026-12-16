@@ -10,7 +10,8 @@ foreach(dep rclcpp rclcpp_lifecycle nav2_core nav2_costmap_2d nav_msgs geometry_
   find_package(${dep} REQUIRED)
 endforeach()
 
-add_library(voronoi_core SHARED src/field.cpp src/planner.cpp src/path_processor.cpp)
+add_library(voronoi_core SHARED src/field.cpp src/planner.cpp src/path_processor.cpp
+  src/start_escape.cpp)
 target_include_directories(voronoi_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(voronoi_core nav2_core nav2_costmap_2d geometry_msgs)
@@ -41,6 +42,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_voronoi test/test_voronoi.cpp)
   target_link_libraries(test_voronoi voronoi_core)
   ament_target_dependencies(test_voronoi nav2_core nav2_costmap_2d geometry_msgs)
+  ament_add_gtest(test_start_escape test/test_start_escape.cpp)
+  target_link_libraries(test_start_escape voronoi_core)
+  ament_target_dependencies(test_start_escape nav2_core nav2_costmap_2d geometry_msgs)
   ament_add_gtest(test_plugin test/test_plugin.cpp)
   target_link_libraries(test_plugin voronoi_global_planner)
   ament_target_dependencies(test_plugin rclcpp rclcpp_lifecycle nav2_core nav2_costmap_2d

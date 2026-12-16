@@ -124,8 +124,7 @@ bool VoronoiField::matchesGeometry(const nav2_costmap_2d::Costmap2D & map) const
          map.getOriginX() == origin_x_ && map.getOriginY() == origin_y_;
 }
 
-bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
-  const Check & check)
+void VoronoiField::validateGeometry(const nav2_costmap_2d::Costmap2D & map)
 {
   const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
   const auto res = map.getResolution();
@@ -137,6 +136,14 @@ bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unk
   {
     throw std::invalid_argument("Invalid or excessively large Voronoi costmap");
   }
+}
+
+bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
+  const Check & check)
+{
+  validateGeometry(map);
+  const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
+  const auto res = map.getResolution();
   const int pw = w + 2, ph = h + 2;
   const size_t count = size_t(w) * h;
   const auto * costs = map.getCharMap();

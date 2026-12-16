@@ -317,30 +317,18 @@ TEST(VoronoiPlanner, SoftBlockedStartCanConnectToTraversableGrid)
   Planner planner;
   unsigned int x, y;
   ASSERT_TRUE(map.worldToMap(start.x, start.y, x, y));
-  for (unsigned char cost : {253, 150}) {
-    map.setCost(x, y, cost);
-    for (bool grid_first : {false, true}) {
-      o.try_grid_path_first = grid_first;
-      const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
-      ASSERT_GT(result.points.size(), 2u);
-      EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
-      EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
-      EXPECT_LT(result.points[1].x, 1.1);
-      voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
-      EXPECT_TRUE(safety.validStartEscape(result.points, 0, result.final_yaw));
-    }
+  map.setCost(x, y, 150);
+  for (bool grid_first : {false, true}) {
+    o.try_grid_path_first = grid_first;
+    const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+    ASSERT_GT(result.points.size(), 2u);
+    EXPECT_FALSE(result.escaped_start);
+    EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
+    EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+    EXPECT_LT(result.points[1].x, 1.1);
+    voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
+    EXPECT_TRUE(safety.validStartEscape(result.points, 0, result.final_yaw));
   }
-  map.setCost(x, y, 253);
-  for (unsigned int ny = y - 1; ny <= y + 1; ++ny) {
-    for (unsigned int nx = x - 1; nx <= x + 1; ++nx) {map.setCost(nx, ny, 253);}
-  }
-  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
-    nav2_core::NoValidPathCouldBeFound);
-
-  map.setCost(x + 1, y, 254);  // Lethal cell intersects the footprint at the original pose.
-  map.setCost(x + 1, y + 1, 150);
-  const auto fallback = planner.plan(map, footprint, start, 0, goal, 0, o);
-  expectRawFallback(fallback, start, goal);
 }
 
 TEST(VoronoiPlanner, GoalToleranceReturnsAReachableNearbyCell)

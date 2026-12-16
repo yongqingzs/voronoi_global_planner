@@ -90,6 +90,8 @@ void VoronoiPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & 
   get("preferred_clearance", options.preferred_clearance);
   get("influence_distance", options.influence_distance);
   get("turn_penalty", options.turn_penalty);
+  get("start_escape.enabled", options.start_escape.enabled);
+  get("start_escape.max_radius", options.start_escape.max_radius);
   auto & s = options.straightening;
   get("straightening.output_spacing", s.output_spacing);
   get("straightening.collision_check_step", s.collision_check_step);
@@ -199,6 +201,14 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
       {goal.pose.position.x, goal.pose.position.y}, yawOf(goal.pose.orientation), options, cancel_checker);
   } catch (const std::invalid_argument & e) {
     throw nav2_core::PlannerException(e.what());
+  }
+  if (result.escaped_start) {
+    const auto & escaped = *result.escaped_start;
+    const auto & original = start.pose.position;
+    RCLCPP_WARN(node->get_logger(),
+      "%s: start escape from (%.3f, %.3f) to (%.3f, %.3f), distance %.3f m",
+      name_.c_str(), original.x, original.y, escaped.x, escaped.y,
+      std::hypot(escaped.x - original.x, escaped.y - original.y));
   }
   if (result.used_fallback) {
     RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 10000,

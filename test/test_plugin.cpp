@@ -44,6 +44,12 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
       {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("veto_test_parameter", true)}).successful);
     EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.voronoi_weight", -1.0)).successful);
     EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.allow_unknown", true)).successful);
+    EXPECT_TRUE(node->get_parameter("GridBased.start_escape.enabled").as_bool());
+    EXPECT_DOUBLE_EQ(node->get_parameter("GridBased.start_escape.max_radius").as_double(), 0.4);
+    EXPECT_FALSE(node->set_parameter(
+      rclcpp::Parameter("GridBased.start_escape.enabled", false)).successful);
+    EXPECT_FALSE(node->set_parameter(
+      rclcpp::Parameter("GridBased.start_escape.max_radius", 0.0)).successful);
     EXPECT_FALSE(plugin->createPlan(start, goal, {}).poses.empty());
     ASSERT_TRUE(node->set_parameters_atomically(
       {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("GridBased.voronoi_weight", 5.0),

@@ -32,6 +32,7 @@ public:
 
 private:
   friend class Planner;
+  static void validateGeometry(const nav2_costmap_2d::Costmap2D & map);
   bool matchesGeometry(const nav2_costmap_2d::Costmap2D & map) const;
   unsigned int width_{0}, height_{0};
   double resolution_{0.0}, origin_x_{0.0}, origin_y_{0.0};
@@ -39,6 +40,12 @@ private:
   // Store distances in cells so the map resolution can retain its double range.
   std::vector<float> obstacle_distance_, skeleton_distance_;
   size_t revision_{0};
+};
+
+struct StartEscapeOptions
+{
+  bool enabled{true};
+  double max_radius{0.4};
 };
 
 struct Options
@@ -62,6 +69,7 @@ struct Options
   double preferred_clearance{0.8};
   double influence_distance{2.0};
   double turn_penalty{0.05};
+  StartEscapeOptions start_escape;
   PathProcessingOptions straightening;
   void validate() const;
 };
@@ -75,6 +83,7 @@ struct Result
   bool guidance_rebuilt{false};
   double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, postprocess_ms{0.0};
   std::string fallback_reason;
+  std::optional<Point> escaped_start;
 };
 
 // One instance per plugin, protected by its lifecycle/plan mutex.
