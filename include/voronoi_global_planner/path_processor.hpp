@@ -2,8 +2,10 @@
 #ifndef VORONOI_GLOBAL_PLANNER__PATH_PROCESSOR_HPP_
 #define VORONOI_GLOBAL_PLANNER__PATH_PROCESSOR_HPP_
 
+#include <array>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -68,10 +70,24 @@ public:
   std::vector<Point> resample(const std::vector<Point> & points) const;
 
 private:
+  friend class Planner;
+  // The planner's guidance is fixed for the lifetime of one postprocessing pass.
+  struct GuidanceEntry
+  {
+    size_t cell{std::numeric_limits<size_t>::max()};
+    unsigned char cost{0};
+  };
+  using GuidanceCache = std::array<GuidanceEntry, 512>;
+  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+    const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
+    std::function<bool()> cancel_checker, std::function<unsigned char(size_t)> center_cost,
+    GuidanceCache & guidance_cache);
+
   struct Metrics {double cost{0.0}; int peak{0}; bool valid{true};};
   const nav2_costmap_2d::Costmap2D & map_;
   const unsigned char * center_costs_{nullptr};
   std::function<unsigned char(size_t)> center_cost_;
+  GuidanceCache * guidance_cache_{nullptr};
   PathProcessingOptions options_;
   std::vector<Point> footprint_;
   double radius_{0.0};

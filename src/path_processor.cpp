@@ -177,10 +177,29 @@ PathProcessor::PathProcessor(const nav2_costmap_2d::Costmap2D & map,
   center_cost_ = std::move(center_cost);
 }
 
+PathProcessor::PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
+  std::function<bool()> cancel_checker, std::function<unsigned char(size_t)> center_cost,
+  GuidanceCache & guidance_cache)
+: PathProcessor(map, footprint, options, std::move(cancel_checker), std::move(center_cost))
+{
+  guidance_cache_ = &guidance_cache;
+}
+
 unsigned char PathProcessor::costAt(size_t cell) const
 {
-  if (center_cost_) {return center_cost_(cell);}
-  return center_costs_ ? center_costs_[cell] : map_.getCost(cell);
+  if (!center_cost_) {return center_costs_ ? center_costs_[cell] : map_.getCost(cell);}
+  if (guidance_cache_) {
+    // Mix the higher bits so adjacent rows can use distinct entries even when
+    // the map width is a multiple of the cache size.
+    const size_t slot = (cell ^ (cell / guidance_cache_->size())) % guidance_cache_->size();
+    auto & entry = (*guidance_cache_)[slot];
+    if (entry.cell != cell) {
+      entry = {cell, center_cost_(cell)};
+    }
+    return entry.cost;
+  }
+  return center_cost_(cell);
 }
 
 bool PathProcessor::blocked(unsigned char cost) const

@@ -561,6 +561,31 @@ TEST(VoronoiPlanner, CancellationTimeoutAndInvalidOptionsDoNotReturnPartialPaths
     std::invalid_argument);
 }
 
+TEST(VoronoiPlanner, DoublePenaltyHandlesLargeWeightsAndTinyDistances)
+{
+  Costmap2D map(40, 30, 0.1, 0, 0, 80);
+  Planner planner;
+  const Point start{1.05, 1.55}, goal{2.95, 1.55};
+  const auto footprint = rectangle();
+  const auto run = [&](const Options & o) {
+      const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+      ASSERT_FALSE(result.points.empty());
+      EXPECT_FALSE(result.used_fallback);
+      EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
+      EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+      expectSafe(map, footprint, o, result);
+    };
+
+  auto o = options();
+  o.cost_travel_multiplier = 1e40;
+  run(o);
+
+  o = options();
+  o.influence_distance = std::numeric_limits<double>::min() / 8.0;
+  o.preferred_clearance = o.influence_distance;
+  run(o);
+}
+
 TEST(VoronoiPlanner, GuidanceCacheTracksSoftCostsOptionsAndCanceledBuilds)
 {
   Costmap2D map(80, 50, 0.1, 0, 0);

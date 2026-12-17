@@ -234,20 +234,65 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
 
   // Share the medial-axis potential with postprocessing so shortcuts retain
   // the corridor preference even on maps without an InflationLayer.
+  const double res = map.getResolution();
+  constexpr double float_min = std::numeric_limits<float>::min();
+  constexpr double float_max = std::numeric_limits<float>::max();
+  const auto fits_float = [](double value) {
+      return value >= float_min && value <= float_max;
+    };
+  const float f_res = fits_float(res) ? static_cast<float>(res) : 0.0f;
+  const double inv_influence_cells = f_res / o.influence_distance;
+  const double inv_preferred_cells = f_res / o.preferred_clearance;
+  const double eps_cells = kEpsilon / res;
+  const double total_weight = o.cost_travel_multiplier + o.voronoi_weight + o.clearance_weight;
+  // Leave room for rounding in the distance products and for adding two A* penalties.
+  const double max_distance_cells = double(w) + h + 2.0;
+  const double max_cell_reciprocal = float_max / (2.0 * max_distance_cells);
+  const bool use_float_penalty = f_res > 0.0f && fits_float(eps_cells) &&
+    fits_float(inv_influence_cells) && fits_float(inv_preferred_cells) &&
+    inv_influence_cells <= max_cell_reciprocal && inv_preferred_cells <= max_cell_reciprocal &&
+    total_weight <= float_max / 4.0 &&
+    (o.cost_travel_multiplier == 0.0 || fits_float(o.cost_travel_multiplier)) &&
+    (o.voronoi_weight == 0.0 || fits_float(o.voronoi_weight)) &&
+    (o.clearance_weight == 0.0 || fits_float(o.clearance_weight));
+  const float f_half_diag = std::sqrt(0.5f);
+  const float f_inv_influence = use_float_penalty ? static_cast<float>(inv_influence_cells) : 0.0f;
+  const float f_inv_preferred = use_float_penalty ? static_cast<float>(inv_preferred_cells) : 0.0f;
+  constexpr float f_inv_252 = 1.0f / 252.0f;
+  const float f_cost_mult = use_float_penalty ? static_cast<float>(o.cost_travel_multiplier) : 0.0f;
+  const float f_voronoi_w = use_float_penalty ? static_cast<float>(o.voronoi_weight) : 0.0f;
+  const float f_clear_w = use_float_penalty ? static_cast<float>(o.clearance_weight) : 0.0f;
+  const float f_eps = use_float_penalty ? static_cast<float>(eps_cells) : 0.0f;
+
   const double inv_influence = 1.0 / o.influence_distance;
   const double inv_preferred = 1.0 / o.preferred_clearance;
   constexpr double inv_252 = 1.0 / 252.0;
-  const double total_weight = o.cost_travel_multiplier + o.voronoi_weight + o.clearance_weight;
   // Keep the search's float precision, scaling only exceptionally large penalties.
-  const double penalty_scale = std::max(
-    1.0, total_weight / std::numeric_limits<float>::max() * 2.0);
+  const double penalty_scale = std::max(1.0, total_weight / float_max * 2.0);
+  const double inv_penalty_scale = 1.0 / penalty_scale;
   const bool use_inv_influence = std::isfinite(inv_influence);
   const bool use_inv_preferred = std::isfinite(inv_preferred);
-  const auto cell_penalty = [&](size_t i, bool for_guidance = false) {
+  const auto cell_penalty = [&](size_t i) -> double {
       const auto cost = costs[i];
+      if (use_float_penalty) {
+        const float clearance = std::max(0.0f, field_.obstacle_distance_[i] - f_half_diag);
+        const float e = std::max(0.0f, 1.0f - clearance * f_inv_influence);
+        const float envelope = e * e;
+        float axis = 0.0f;
+        if (envelope > 0.0f && f_voronoi_w > 0.0f) {
+          const float to_axis = field_.skeleton_distance_[i];
+          if (to_axis < kGridInfinity) {
+            axis = to_axis / std::max(f_eps, clearance + to_axis);
+          }
+        }
+        const float p = std::max(0.0f, 1.0f - clearance * f_inv_preferred);
+        const float normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0f : cost * f_inv_252;
+        return f_cost_mult * normalized + f_voronoi_w * axis * envelope + f_clear_w * (p * p);
+      }
+
       const double clearance = field_.clearanceUnchecked(i);
-      // Preserve byte rounding for guidance and handle reciprocals that overflow.
-      const double e = std::max(0.0, 1.0 - (!for_guidance && use_inv_influence ?
+      // A tiny input distance can overflow its reciprocal.
+      const double e = std::max(0.0, 1.0 - (use_inv_influence ?
         clearance * inv_influence : clearance / o.influence_distance));
       const double envelope = e * e;
       double axis = 0.0;
@@ -258,22 +303,23 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           axis = to_axis / std::max(kEpsilon, clearance + to_axis);
         }
       }
-      const double p = std::max(0.0, 1.0 - (!for_guidance && use_inv_preferred ?
+      const double p = std::max(0.0, 1.0 - (use_inv_preferred ?
         clearance * inv_preferred : clearance / o.preferred_clearance));
       const double proximity = p * p;
-      const double normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0 :
-        (for_guidance ? cost / 252.0 : cost * inv_252);
+      const double normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0 : cost * inv_252;
       return o.cost_travel_multiplier * normalized +
              o.voronoi_weight * axis * envelope + o.clearance_weight * proximity;
     };
+  const double guidance_scale = total_weight > 0.0 ? 252.0 / total_weight : 0.0;
+  const bool use_guidance_scale = std::isfinite(guidance_scale);
   const auto guidance_cost = [&](size_t i) {
       const auto cost = costs[i];
-      if (!traversable(i) || cost == nav2_costmap_2d::NO_INFORMATION || total_weight <= 0.0) {
+      if (cost >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE || total_weight <= 0.0) {
         return cost;
       }
-      const double penalty = cell_penalty(i, true);
-      const double scaled = penalty_scale == 1.0 ?
-        252.0 * penalty / total_weight : 252.0 * (penalty / total_weight);
+      const double penalty = cell_penalty(i);
+      const double scaled = use_guidance_scale ?
+        penalty * guidance_scale : 252.0 * (penalty / total_weight);
       return static_cast<unsigned char>(
         std::clamp(std::lround(scaled), 0L, static_cast<long>(safety_options.max_center_cost)));
     };
@@ -369,7 +415,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
               penalty += inscribed_penalty;
             }
           }
-          return static_cast<float>(penalty / penalty_scale);
+          return static_cast<float>(penalty * inv_penalty_scale);
         };
       enqueue(root, 0.0, root, estimate(start_cell % w, start_cell / w));
       while (!open.empty()) {
@@ -505,7 +551,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   try {
     auto post_options = safety_options;
     post_options.cost_travel_multiplier = total_weight;
-    PathProcessor post(map, footprint, post_options, guarded_cancel, guidance_cost);
+    PathProcessor::GuidanceCache guidance_cache;
+    PathProcessor post(map, footprint, post_options, guarded_cancel, guidance_cost, guidance_cache);
     // The optimizer checks continuous connections, so it can bypass the
     // short cell-center detours at the exact start and goal.
     auto input = raw;
