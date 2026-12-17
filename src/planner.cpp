@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@ namespace
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kEpsilon = 1e-9;
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
+constexpr float kGridInfinity = std::numeric_limits<float>::infinity();
 constexpr std::array<int, 8> kDx{{1, 1, 0, -1, -1, -1, 0, 1}};
 constexpr std::array<int, 8> kDy{{0, 1, 1, 1, 0, -1, -1, -1}};
 double distance(Point a, Point b) {return std::hypot(a.x - b.x, a.y - b.y);}
@@ -35,6 +37,20 @@ struct Timer
   double & elapsed;
   Clock::time_point start{Clock::now()};
   ~Timer() {elapsed += elapsedMs(start);}
+};
+
+struct GridCostReset
+{
+  std::vector<float> & grid_costs;
+  std::vector<uint32_t> & touched_cells;
+
+  ~GridCostReset()
+  {
+    for (const auto cell : touched_cells) {
+      grid_costs[cell] = kGridInfinity;
+    }
+    touched_cells.clear();
+  }
 };
 }  // namespace
 
@@ -145,7 +161,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     // The guidance snapshot was committed with a valid field. Equal raw costs
     // and the same unknown policy also imply an equal occupancy mask.
     same_costs = work.guidance_options && field_.matchesGeometry(map) &&
-      std::equal(work.raw_costs.begin(), work.raw_costs.end(), costs);
+      work.raw_costs.size() == count && std::memcmp(work.raw_costs.data(), costs, count) == 0;
     if (!same_costs || work.guidance_options->allow_unknown != o.allow_unknown) {
       result.field_rebuilt = field_.update(map, o.allow_unknown, check);
     }
@@ -255,12 +271,16 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   auto & open = work.open;
   open.clear();
   auto & grid_costs = work.grid_costs;
+  auto & touched_cells = work.touched_cells;
+  const GridCostReset reset_grid_costs{grid_costs, touched_cells};
   auto & grid_parents = work.grid_parents;
   auto & sparse_costs = work.sparse_costs;
   if (sparse_records) {
     sparse_costs.clear();
   } else {
-    grid_costs.assign(count, std::numeric_limits<float>::infinity());
+    if (grid_costs.size() != count) {
+      grid_costs.assign(count, kGridInfinity);
+    }
     grid_parents.resize(count);
   }
   const auto recorded_cost = [&](size_t state) {
@@ -272,8 +292,11 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       if (sparse_records) {
         sparse_costs.insert_or_assign(state, Record{g, parent});
       } else {
-        grid_costs[state] = static_cast<float>(g);
         // Field validation bounds the number of cells below INT_MAX.
+        if (grid_costs[state] == kGridInfinity) {
+          touched_cells.push_back(static_cast<uint32_t>(state));
+        }
+        grid_costs[state] = static_cast<float>(g);
         grid_parents[state] = static_cast<uint32_t>(parent);
       }
       open.push({g + estimate(state / stride), g, state});

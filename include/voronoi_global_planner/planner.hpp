@@ -119,6 +119,7 @@ private:
     std::vector<unsigned char> raw_costs, guidance;
     std::vector<float> travel;
     std::vector<float> grid_costs;
+    std::vector<uint32_t> touched_cells;
     std::vector<uint32_t> grid_parents;
     std::unordered_map<size_t, Record> sparse_costs;
     Queue open;
