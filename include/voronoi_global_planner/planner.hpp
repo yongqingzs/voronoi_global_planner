@@ -2,6 +2,7 @@
 #ifndef VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 #define VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -32,10 +33,23 @@ public:
 
 private:
   friend class Planner;
+  // The planner uses these after establishing that the cell is in the field.
+  double obstacleDistanceUnchecked(size_t cell) const
+  {
+    return obstacle_distance_[cell] * resolution_;
+  }
+  double skeletonDistanceUnchecked(size_t cell) const
+  {
+    return skeleton_distance_[cell] * resolution_;
+  }
+  double clearanceUnchecked(size_t cell) const
+  {
+    return std::max(0.0, obstacleDistanceUnchecked(cell) - half_diag_);
+  }
   static void validateGeometry(const nav2_costmap_2d::Costmap2D & map);
   bool matchesGeometry(const nav2_costmap_2d::Costmap2D & map) const;
   unsigned int width_{0}, height_{0};
-  double resolution_{0.0}, origin_x_{0.0}, origin_y_{0.0};
+  double resolution_{0.0}, origin_x_{0.0}, origin_y_{0.0}, half_diag_{0.0};
   std::vector<unsigned char> occupied_, skeleton_;
   // Store distances in cells so the map resolution can retain its double range.
   std::vector<float> obstacle_distance_, skeleton_distance_;
@@ -52,7 +66,7 @@ struct Options
 {
   Options()
   {
-    // The internal guidance map includes a medial-axis potential. Allow small
+    // The internal guidance costs include a medial-axis potential. Allow small
     // lateral departures while rounding its discrete ridge.
     straightening.peak_cost_tolerance = 30;
   }
@@ -116,8 +130,7 @@ private:
   {
     size_t count{0};
     std::optional<Options> guidance_options;
-    std::vector<unsigned char> raw_costs, guidance;
-    std::vector<float> travel;
+    std::vector<unsigned char> raw_costs;
     std::vector<float> grid_costs;
     std::vector<uint32_t> touched_cells;
     std::vector<uint32_t> grid_parents;

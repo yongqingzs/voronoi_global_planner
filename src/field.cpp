@@ -185,7 +185,7 @@ double siteDistance(int x, int y, int site_x, int site_y)
 
 double VoronoiField::clearance(size_t cell) const
 {
-  return std::max(0.0, obstacleDistance(cell) - resolution_ * std::sqrt(0.5));
+  return std::max(0.0, obstacleDistance(cell) - half_diag_);
 }
 
 bool VoronoiField::matchesGeometry(const nav2_costmap_2d::Costmap2D & map) const
@@ -304,6 +304,7 @@ bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unk
   obstacle_distance_ = std::move(obstacles);
   skeleton_distance_ = std::move(skeleton_distance);
   width_ = w; height_ = h; resolution_ = res;
+  half_diag_ = resolution_ * std::sqrt(0.5);
   origin_x_ = map.getOriginX(); origin_y_ = map.getOriginY();
   ++revision_;
   return true;

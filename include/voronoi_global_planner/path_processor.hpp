@@ -52,6 +52,9 @@ public:
   PathProcessor(const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
     std::function<bool()> cancel_checker, const std::vector<unsigned char> & center_costs);
+  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+    const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
+    std::function<bool()> cancel_checker, std::function<unsigned char(size_t)> center_cost);
   PathProcessingResult process(const std::vector<Point> & input, double start_yaw,
     double final_yaw, bool escape_start_cell = false);
   bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
@@ -67,7 +70,8 @@ public:
 private:
   struct Metrics {double cost{0.0}; int peak{0}; bool valid{true};};
   const nav2_costmap_2d::Costmap2D & map_;
-  const unsigned char * center_costs_;
+  const unsigned char * center_costs_{nullptr};
+  std::function<unsigned char(size_t)> center_cost_;
   PathProcessingOptions options_;
   std::vector<Point> footprint_;
   double radius_{0.0};
@@ -77,6 +81,7 @@ private:
   std::chrono::steady_clock::time_point deadline_;
   void checkCancel() const;
   void checkDeadline() const;
+  unsigned char costAt(size_t cell) const;
   bool blocked(unsigned char cost) const;
   bool validPose(Point p, double yaw, double sweep_margin,
     std::optional<size_t> start_cell = {}, bool * footprint_overlap = nullptr) const;
