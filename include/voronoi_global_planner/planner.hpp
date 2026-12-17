@@ -77,6 +77,7 @@ struct Options
     straightening.peak_cost_tolerance = 30;
   }
   bool allow_unknown{false};
+  bool allow_inscribed_fallback{true};
   bool use_final_approach_orientation{false};
   bool try_grid_path_first{true};
   double tolerance{0.0};
@@ -102,6 +103,7 @@ struct Result
   size_t grid_expanded{0}, raw_points{0}, rounded_corners{0};
   bool field_rebuilt{false}, used_tolerance{false}, used_fallback{false};
   bool guidance_rebuilt{false};
+  bool used_inscribed_fallback{false};
   double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, postprocess_ms{0.0};
   std::string fallback_reason;
   std::optional<Point> escaped_start;

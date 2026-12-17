@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include "nav2_core/planner_exceptions.hpp"
@@ -44,7 +45,9 @@ struct GridCostReset
   std::vector<float> & grid_costs;
   std::vector<uint32_t> & touched_cells;
 
-  ~GridCostReset()
+  ~GridCostReset() {clear();}
+
+  void clear() const
   {
     for (const auto cell : touched_cells) {
       grid_costs[cell] = kGridInfinity;
@@ -179,9 +182,6 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
              cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
     };
-  const auto start_cost = costs[start_cell];
-  const bool escape_post_start =
-    start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost;
   bool goal_traversable = traversable(goal_cell);
   if (!goal_traversable && o.tolerance == 0.0) {
     throw nav2_core::GoalOccupied("Voronoi goal center is blocked");
@@ -294,7 +294,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   // Tracking arrival directions adds a soft turn cost to the same graph.
   const bool track_heading = !o.try_grid_path_first && o.turn_penalty > 0.0;
   // Sparse double records also handle scales outside the dense float range.
-  const bool sparse_records = track_heading ||
+  bool sparse_records = track_heading ||
     cardinal_step < std::numeric_limits<float>::min() ||
     diagonal_step * (1.0 + total_weight) * o.max_iterations >
     std::numeric_limits<float>::max() / 2.0;
@@ -339,61 +339,102 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   double best_error = kInfinity;
   size_t first_approach_expansion = 0;
   const auto search_started = Clock::now();
-  enqueue(root, 0.0, root, estimate(start_cell % w, start_cell / w));
-  while (!open.empty()) {
-    check();
-    const auto current = open.top();
-    open.pop();
-    const double queued_cost = sparse_records ? current.g : double(static_cast<float>(current.g));
-    if (queued_cost != recorded_cost(current.state)) {continue;}
-    const size_t cell = current.state / stride;
-    ++result.grid_expanded;
-    if (cell == goal_cell && goal_traversable) {
-      terminal = current.state;
-      break;
-    }
-    if (o.tolerance > 0.0 && !result.escaped_goal) {
-      const double error = distance(current.state == root ? start : center(cell), goal);
-      if (error <= o.tolerance + kEpsilon && error < best_error) {
-        if (best == missing) {first_approach_expansion = result.grid_expanded;}
-        best = current.state;
-        best_error = error;
-      }
-    }
-    if (best != missing && result.grid_expanded - first_approach_expansion >=
-      size_t(o.max_on_approach_iterations))
-    {
-      break;
-    }
-    if (result.grid_expanded >= size_t(o.max_iterations)) {
-      if (best != missing) {break;}
-      throw nav2_core::PlannerTimedOut("Voronoi grid search iteration limit reached");
-    }
+  constexpr double inscribed_penalty = 50.0;
+  // Specialize the pass at compile time to keep the primary expansion loop unchanged.
+  const auto search = [&](auto allow_inscribed) {
+      const auto can_cross = [&](size_t cell) {
+          if constexpr (allow_inscribed) {
+            return traversable(cell) || costs[cell] == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+          }
+          return traversable(cell);
+        };
+      const auto search_penalty = [&](size_t cell) {
+          double penalty = cell_penalty(cell);
+          if constexpr (allow_inscribed) {
+            if (costs[cell] == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+              penalty += inscribed_penalty;
+            }
+          }
+          return static_cast<float>(penalty / penalty_scale);
+        };
+      enqueue(root, 0.0, root, estimate(start_cell % w, start_cell / w));
+      while (!open.empty()) {
+        check();
+        const auto current = open.top();
+        open.pop();
+        const double queued_cost =
+          sparse_records ? current.g : double(static_cast<float>(current.g));
+        if (queued_cost != recorded_cost(current.state)) {continue;}
+        const size_t cell = current.state / stride;
+        ++result.grid_expanded;
+        if (cell == goal_cell && goal_traversable) {
+          terminal = current.state;
+          break;
+        }
+        // Crossing inscribed cells leaves the existing goal eligibility policy intact.
+        if (o.tolerance > 0.0 && !result.escaped_goal &&
+          (!allow_inscribed || traversable(cell)))
+        {
+          const double error = distance(current.state == root ? start : center(cell), goal);
+          if (error <= o.tolerance + kEpsilon && error < best_error) {
+            if (best == missing) {first_approach_expansion = result.grid_expanded;}
+            best = current.state;
+            best_error = error;
+          }
+        }
+        if (best != missing && result.grid_expanded - first_approach_expansion >=
+          size_t(o.max_on_approach_iterations))
+        {
+          break;
+        }
+        if (result.grid_expanded >= size_t(o.max_iterations)) {
+          if (best != missing) {break;}
+          throw nav2_core::PlannerTimedOut("Voronoi grid search iteration limit reached");
+        }
 
-    const int x = cell % w, y = cell / w;
-    const double incoming = !track_heading ? 0.0 :
-      (current.state == root ? start_yaw : (current.state % stride) * kPi / 4.0);
-    const double current_penalty = static_cast<float>(cell_penalty(cell) / penalty_scale);
-    for (size_t dir = 0; dir < kDx.size(); ++dir) {
-      const int nx = x + kDx[dir], ny = y + kDy[dir];
-      if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
-      const size_t next = size_t(ny) * w + nx;
-      if (next == start_cell || !traversable(next)) {continue;}
-      const size_t state = next * stride + (track_heading ? dir : 0);
-      const double step = kDx[dir] && kDy[dir] ? diagonal_step : cardinal_step;
-      const double next_penalty = static_cast<float>(cell_penalty(next) / penalty_scale);
-      const double average_penalty = (current_penalty + next_penalty) * 0.5;
-      double candidate = current.g + step * (1.0 + average_penalty * penalty_scale);
-      if (track_heading) {
-        const double turn = std::remainder(dir * kPi / 4.0 - incoming, 2.0 * kPi);
-        candidate += o.turn_penalty * std::abs(turn);
+        const int x = cell % w, y = cell / w;
+        const double incoming = !track_heading ? 0.0 :
+          (current.state == root ? start_yaw : (current.state % stride) * kPi / 4.0);
+        const double current_penalty = search_penalty(cell);
+        for (size_t dir = 0; dir < kDx.size(); ++dir) {
+          const int nx = x + kDx[dir], ny = y + kDy[dir];
+          if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
+          const size_t next = size_t(ny) * w + nx;
+          if (next == start_cell || !can_cross(next)) {continue;}
+          const size_t state = next * stride + (track_heading ? dir : 0);
+          const double step = kDx[dir] && kDy[dir] ? diagonal_step : cardinal_step;
+          const double next_penalty = search_penalty(next);
+          const double average_penalty = (current_penalty + next_penalty) * 0.5;
+          double candidate = current.g + step * (1.0 + average_penalty * penalty_scale);
+          if (track_heading) {
+            const double turn = std::remainder(dir * kPi / 4.0 - incoming, 2.0 * kPi);
+            candidate += o.turn_penalty * std::abs(turn);
+          }
+          // Compare at the stored precision. The queue carries the unrounded
+          // cost so long routes do not accumulate float rounding at every step.
+          const double stored_cost =
+            sparse_records ? candidate : double(static_cast<float>(candidate));
+          if (stored_cost < recorded_cost(state)) {
+            enqueue(state, candidate, current.state, estimate(nx, ny));
+          }
+        }
       }
-      // Compare at the stored precision. The queue carries the unrounded
-      // cost so long routes do not accumulate float rounding at every step.
-      const double stored_cost = sparse_records ? candidate : double(static_cast<float>(candidate));
-      if (stored_cost < recorded_cost(state)) {
-        enqueue(state, candidate, current.state, estimate(nx, ny));
-      }
+    };
+  search(std::false_type{});
+  if (terminal == missing && best == missing && o.allow_inscribed_fallback) {
+    check();
+    reset_grid_costs.clear();
+    sparse_costs.clear();
+    open.clear();
+    // Keep the combined iteration count and the original planning deadline.
+    sparse_records = sparse_records ||
+      diagonal_step * (1.0 + total_weight + inscribed_penalty) * o.max_iterations >
+      std::numeric_limits<float>::max() / 2.0;
+    search(std::true_type{});
+    if (terminal != missing || best != missing) {
+      result.used_inscribed_fallback = true;
+      safety_options.max_center_cost = std::max(
+        safety_options.max_center_cost, int(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE));
     }
   }
   result.grid_search_ms = elapsedMs(search_started);
@@ -437,6 +478,9 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   result.raw_points = raw.size();
 
   const auto post_started = Clock::now();
+  const auto start_cost = costs[start_cell];
+  const bool escape_post_start =
+    start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost;
   try {
     auto post_options = safety_options;
     post_options.cost_travel_multiplier = total_weight;
@@ -475,6 +519,13 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
 
   check();
   result.final_yaw = final_yaw(raw);
+  if (result.used_inscribed_fallback) {
+    PathProcessor safety(map, footprint, safety_options, guarded_cancel);
+    if (!safety.validPath(raw, start_yaw, result.final_yaw)) {
+      throw nav2_core::NoValidPathCouldBeFound(
+              "Inscribed fallback failed swept-footprint validation: " + safety.lastFailure());
+    }
+  }
   result.points = std::move(raw);
   result.used_fallback = true;
   result.postprocess_ms = elapsedMs(post_started);

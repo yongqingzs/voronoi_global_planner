@@ -113,7 +113,8 @@ void PathProcessingOptions::validate() const
     !std::isfinite(options.corner_radius) || options.corner_radius < 0.0 ||
     !std::isfinite(options.cost_travel_multiplier) || options.cost_travel_multiplier < 0.0 ||
     !std::isfinite(options.max_cost_ratio) || options.max_cost_ratio < 1.0 ||
-    options.max_center_cost < 0 || options.max_center_cost > 252 ||
+    options.max_center_cost < 0 ||
+    options.max_center_cost > nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE ||
     options.peak_cost_tolerance < 0 || options.peak_cost_tolerance > 252 ||
     !std::isfinite(options.min_corner_angle) || !std::isfinite(options.max_corner_angle) ||
     options.min_corner_angle <= 0.0 || options.min_corner_angle >= options.max_corner_angle ||

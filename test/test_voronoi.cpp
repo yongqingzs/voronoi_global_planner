@@ -220,6 +220,42 @@ TEST(VoronoiPlanner, NarrowAisleReturnsRawPathWithExactOffGridEndpoints)
   }
 }
 
+TEST(VoronoiPlanner, InscribedFallbackCrossesPinchedDoorway)
+{
+  using nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+  using nav2_costmap_2d::LETHAL_OBSTACLE;
+  Costmap2D map(40, 24, 0.175, 0, 0);
+  // Four inscribed cells fill a 0.7 m opening in a lethal wall.
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+    map.setCost(20, y, y >= 10 && y < 14 ? INSCRIBED_INFLATED_OBSTACLE : LETHAL_OBSTACLE);
+  }
+  Point start, goal;
+  map.mapToWorld(8, 11, start.x, start.y);
+  map.mapToWorld(32, 11, goal.x, goal.y);
+  const auto footprint = rectangle(0.45, 0.22);
+  Planner planner;
+  auto o = options();
+  for (bool grid_first : {true, false}) {
+    o.try_grid_path_first = grid_first;
+    o.allow_inscribed_fallback = true;
+    const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+    EXPECT_TRUE(result.used_inscribed_fallback);
+    ASSERT_FALSE(result.points.empty());
+    EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+    EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+    auto safety_options = o.straightening;
+    safety_options.max_center_cost = INSCRIBED_INFLATED_OBSTACLE;
+    voronoi_global_planner::PathProcessor safety(map, footprint, safety_options);
+    EXPECT_TRUE(safety.validPath(result.points, 0, result.final_yaw)) << safety.lastFailure();
+
+    EXPECT_THROW(planner.plan(map, rectangle(0.45, 0.40), start, 0, goal, 0, o),
+      nav2_core::NoValidPathCouldBeFound);
+    o.allow_inscribed_fallback = false;
+    EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+      nav2_core::NoValidPathCouldBeFound);
+  }
+}
+
 TEST(VoronoiPlanner, UnknownWallPolicyAppliesToFullFootprint)
 {
   Costmap2D map(55, 30, 0.1, 0, 0);
@@ -605,8 +641,12 @@ TEST(VoronoiPlanner, ExactEndpointsDoNotRequireDiagonalCellCenterSnaps)
 TEST(VoronoiPlanner, EndpointConnectionsCannotJumpAcrossASealedWall)
 {
   Costmap2D map(60, 40, 0.1, 0, 0);
-  for (unsigned y = 0; y < 40; ++y) {map.setCost(30, y, 254);}
+  for (unsigned y = 0; y < 40; ++y) {
+    map.setCost(29, y, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+    map.setCost(30, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
   Planner planner; auto o = options();
+  o.allow_inscribed_fallback = true;
   for (bool grid_first : {true, false}) {
     o.try_grid_path_first = grid_first;
     EXPECT_THROW(planner.plan(map, rectangle(), {2.65, 2.05}, 0,

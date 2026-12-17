@@ -78,6 +78,7 @@ void VoronoiPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & 
       read(node, prefix + key, value, read_only);
     };
   get("allow_unknown", options.allow_unknown);
+  get("allow_inscribed_fallback", options.allow_inscribed_fallback);
   get("use_final_approach_orientation", options.use_final_approach_orientation);
   get("try_grid_path_first", options.try_grid_path_first);
   get("tolerance", options.tolerance);
@@ -219,6 +220,10 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
       "%s: goal escape from (%.3f, %.3f) to (%.3f, %.3f), distance %.3f m",
       name_.c_str(), original.x, original.y, escaped.x, escaped.y,
       std::hypot(escaped.x - original.x, escaped.y - original.y));
+  }
+  if (result.used_inscribed_fallback) {
+    RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 10000,
+      "%s: used the inscribed-cost (253) grid search fallback", name_.c_str());
   }
   if (result.used_fallback) {
     RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 10000,
