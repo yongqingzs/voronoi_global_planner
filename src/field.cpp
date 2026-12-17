@@ -2,14 +2,10 @@
 #include "voronoi_global_planner/planner.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <exception>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include "nav2_costmap_2d/cost_values.hpp"
 
@@ -19,71 +15,14 @@ namespace
 {
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 
-template<typename Work>
-void parallelRanges(int length, unsigned thread_count, const Check & check, const Work & work)
-{
-  if (thread_count == 1) {
-    work(0, length, [&]() {
-      if (check) {check();}
-      return true;
-    });
-    return;
-  }
-
-  std::mutex check_mutex;
-  std::atomic<bool> stop{false};
-  std::exception_ptr first_error;
-  // Call with check_mutex held.
-  const auto record_error = [&]() {
-      if (!first_error) {first_error = std::current_exception();}
-      stop.store(true, std::memory_order_relaxed);
-    };
-  const auto guarded_check = [&]() {
-      if (stop.load(std::memory_order_relaxed)) {return false;}
-      if (!check) {return true;}
-      const std::lock_guard<std::mutex> lock(check_mutex);
-      if (stop.load(std::memory_order_relaxed)) {return false;}
-      try {
-        check();
-        return true;
-      } catch (...) {
-        record_error();
-        return false;
-      }
-    };
-  const auto run = [&](unsigned worker) {
-      const int begin = int(int64_t(length) * worker / thread_count);
-      const int end = int(int64_t(length) * (worker + 1) / thread_count);
-      if (begin == end || stop.load(std::memory_order_relaxed)) {return;}
-      try {
-        work(begin, end, guarded_check);
-      } catch (...) {
-        const std::lock_guard<std::mutex> lock(check_mutex);
-        record_error();
-      }
-    };
-
-  std::vector<std::thread> workers;
-  workers.reserve(thread_count - 1);
-  try {
-    for (unsigned worker = 1; worker < thread_count; ++worker) {
-      workers.emplace_back(run, worker);
-    }
-    run(0);
-  } catch (...) {
-    const std::lock_guard<std::mutex> lock(check_mutex);
-    record_error();
-  }
-  for (auto & worker : workers) {worker.join();}
-  if (first_error) {std::rethrow_exception(first_error);}
-}
+constexpr double kNoSite = -1.0;
 
 // Lower envelope of one-dimensional parabolas. Empty scanlines are allowed.
 void transformLine(const std::vector<double> & input, std::vector<int> & nearest, std::vector<int> & sites, std::vector<double> & limits, int n)
 {
   int last = -1;
   for (int q = 0; q < n; ++q) {
-    if (!std::isfinite(input[q])) {continue;}
+    if (input[q] == kNoSite) {continue;}
     double intersection = -kInfinity;
     while (last >= 0) {
       const int p = sites[last];
@@ -97,81 +36,79 @@ void transformLine(const std::vector<double> & input, std::vector<int> & nearest
     limits[last] = last == 0 ? -kInfinity : intersection;
     limits[last + 1] = kInfinity;
   }
+  if (last < 0) {
+    std::fill_n(nearest.data(), n, -1);
+    return;
+  }
   int envelope = 0;
   for (int q = 0; q < n; ++q) {
-    if (last < 0) {nearest[q] = -1; continue;}
     while (envelope < last && limits[envelope + 1] < q) {++envelope;}
     nearest[q] = sites[envelope];
   }
 }
 
 std::vector<int> nearestSites(const std::vector<unsigned char> & seeds, int w, int h,
-  unsigned thread_count, const Check & check)
+  const Check & check)
 {
   std::vector<int> labels(size_t(w) * h);
-  parallelRanges(h, thread_count, check,
-    [&](int begin, int end, const auto & guarded_check) {
-      for (int y = begin; y < end; ++y) {
-        if (!guarded_check()) {return;}
-        int * row = labels.data() + size_t(y) * w;
-        const auto * seed_row = seeds.data() + size_t(y) * w;
-        int left = -1;
-        for (int x = 0; x < w; ++x) {
-          if (seed_row[x]) {left = x;}
-          row[x] = left;
-        }
-        int right = w;
-        for (int x = w - 1; x >= 0; --x) {
-          if (seed_row[x]) {right = x;}
-          if (right < w && (row[x] < 0 || right - x < x - row[x])) {
-            row[x] = right;
-          }
-        }
+  for (int y = 0; y < h; ++y) {
+    if (check) {check();}
+    int * row = labels.data() + size_t(y) * w;
+    const auto * seed_row = seeds.data() + size_t(y) * w;
+    int left = -1;
+    for (int x = 0; x < w; ++x) {
+      if (seed_row[x]) {left = x;}
+      row[x] = left;
+    }
+    if (left < 0) {continue;}
+    int right = w;
+    for (int x = w - 1; x >= 0; --x) {
+      if (seed_row[x]) {right = x;}
+      if (right < w && (row[x] < 0 || right - x < x - row[x])) {
+        row[x] = right;
       }
-    });
+    }
+  }
 
   // Retain one integer label per cell. Compute horizontal squared distances
   // in double only for the column being processed, then replace the labels.
   constexpr int block_width = 16;
   const int block_count = (w - 1) / block_width + 1;
-  parallelRanges(block_count, thread_count, check,
-    [&](int begin, int end, const auto & guarded_check) {
-      std::vector<int> columns(size_t(std::min(block_width, w - begin * block_width)) * h);
-      std::vector<double> input(h), limits(size_t(h) + 1);
-      std::vector<int> nearest(h), sites(h);
-      for (int block_index = begin; block_index < end; ++block_index) {
-        const int first = block_index * block_width;
-        const int block = std::min(block_width, w - first);
-        for (int y = 0; y < h; ++y) {
-          if ((y & 255) == 0 && !guarded_check()) {return;}
-          const size_t row = size_t(y) * w + first;
-          for (int x = 0; x < block; ++x) {
-            columns[size_t(x) * h + y] = labels[row + x];
-          }
-        }
-        for (int x = 0; x < block; ++x) {
-          if (!guarded_check()) {return;}
-          auto * column = columns.data() + size_t(x) * h;
-          for (int y = 0; y < h; ++y) {
-            const double delta = double(first + x) - column[y];
-            input[y] = column[y] < 0 ? kInfinity : delta * delta;
-          }
-          transformLine(input, nearest, sites, limits, h);
-          for (int y = 0; y < h; ++y) {
-            const int row = nearest[y];
-            sites[y] = row < 0 ? -1 : row * w + column[row];
-          }
-          std::copy_n(sites.data(), h, column);
-        }
-        for (int y = 0; y < h; ++y) {
-          if ((y & 255) == 0 && !guarded_check()) {return;}
-          const size_t row = size_t(y) * w + first;
-          for (int x = 0; x < block; ++x) {
-            labels[row + x] = columns[size_t(x) * h + y];
-          }
-        }
+  std::vector<int> columns(size_t(std::min(block_width, w)) * h);
+  std::vector<double> input(h), limits(size_t(h) + 1);
+  std::vector<int> nearest(h), sites(h);
+  for (int block_index = 0; block_index < block_count; ++block_index) {
+    const int first = block_index * block_width;
+    const int block = std::min(block_width, w - first);
+    for (int y = 0; y < h; ++y) {
+      if ((y & 255) == 0 && check) {check();}
+      const size_t row = size_t(y) * w + first;
+      for (int x = 0; x < block; ++x) {
+        columns[size_t(x) * h + y] = labels[row + x];
       }
-    });
+    }
+    for (int x = 0; x < block; ++x) {
+      if (check) {check();}
+      auto * column = columns.data() + size_t(x) * h;
+      for (int y = 0; y < h; ++y) {
+        const double delta = double(first + x) - column[y];
+        input[y] = column[y] < 0 ? kNoSite : delta * delta;
+      }
+      transformLine(input, nearest, sites, limits, h);
+      for (int y = 0; y < h; ++y) {
+        const int row = nearest[y];
+        sites[y] = row < 0 ? -1 : row * w + column[row];
+      }
+      std::copy_n(sites.data(), h, column);
+    }
+    for (int y = 0; y < h; ++y) {
+      if ((y & 255) == 0 && check) {check();}
+      const size_t row = size_t(y) * w + first;
+      for (int x = 0; x < block; ++x) {
+        labels[row + x] = columns[size_t(x) * h + y];
+      }
+    }
+  }
   return labels;
 }
 
@@ -213,12 +150,10 @@ bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unk
   const Check & check)
 {
   validateGeometry(map);
-  const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
+  const int w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
   const auto res = map.getResolution();
   const int pw = w + 2, ph = h + 2;
   const size_t count = size_t(w) * h;
-  const unsigned thread_count = count < 65536 ? 1u :
-    std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
   const auto * costs = map.getCharMap();
   const auto occupied_at = [allow_unknown](unsigned char cost) {
       return cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
@@ -226,7 +161,7 @@ bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unk
     };
   if (matchesGeometry(map))
   {
-    unsigned int y = 0;
+    int y = 0;
     for (; y < h; ++y) {
       if (check) {check();}
       const size_t offset = size_t(y) * w;
@@ -245,61 +180,78 @@ bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unk
   {
     const auto nearest = [&]() {
         std::vector<unsigned char> padded(size_t(pw) * ph, 1);
-        for (unsigned int y = 0; y < h; ++y) {
+        for (int y = 0; y < h; ++y) {
           if (check) {check();}
           const size_t offset = size_t(y) * w;
           auto * row = occupied.data() + offset;
           std::transform(costs + offset, costs + offset + w, row, occupied_at);
           std::copy_n(row, w, padded.data() + size_t(y + 1) * pw + 1);
         }
-        return nearestSites(padded, pw, ph, thread_count, check);
+        return nearestSites(padded, pw, ph, check);
       }();
-    parallelRanges(h, thread_count, check,
-      [&](int begin, int end, const auto & guarded_check) {
-        for (int y = begin; y < end; ++y) {
-          if (!guarded_check()) {return;}
-          for (unsigned int x = 0; x < w; ++x) {
-            const size_t i = size_t(y) * w + x, p = size_t(y + 1) * pw + x + 1;
-            if (occupied[i]) {continue;}
-            const int site = nearest[p], ax = site % pw, ay = site / pw;
-            const double distance = siteDistance(x + 1, y + 1, ax, ay);
-            const float rounded = static_cast<float>(distance);
-            // Preserve the conservative clearance bound after quantization.
-            obstacles[i] = rounded > distance ? std::nextafter(rounded, 0.0f) : rounded;
-            for (int dy = -1; dy <= 1 && !skeleton[i]; ++dy) {
-              for (int dx = -1; dx <= 1; ++dx) {
-                if (dx == 0 && dy == 0) {continue;}
-                const int other = nearest[size_t(y + 1 + dy) * pw + int(x) + 1 + dx];
-                const int bx = other % pw, by = other / pw;
-                // Reject adjacent sites on the same wall. Opposing sites indicate
-                // a medial-axis ridge; a two-cell envelope needs no fragile thinning.
-                const double vx = double(x) + 1 - ax, vy = double(y) + 1 - ay;
-                const double ux = double(x) + 1 - bx, uy = double(y) + 1 - by;
-                if (double(ax - bx) * (ax - bx) + double(ay - by) * (ay - by) > 4.0 &&
-                  vx * ux + vy * uy <= 0.0)
-                {
-                  skeleton[i] = 1; break;
-                }
+    for (int y = 0; y < h; ++y) {
+      if (check) {check();}
+      const size_t row = size_t(y) * w;
+      const int py = y + 1;
+      const auto * padded_row = nearest.data() + size_t(py) * pw;
+      int previous_site = -1, ax = 0, ay = 0;
+      for (int x = 0; x < w; ++x) {
+        const size_t i = row + x;
+        if (occupied[i]) {continue;}
+        const int px = x + 1;
+        const int site = padded_row[px];
+        if (site != previous_site) {
+          ax = site % pw;
+          ay = site / pw;
+          previous_site = site;
+        }
+        const double distance = siteDistance(px, py, ax, ay);
+        const float rounded = static_cast<float>(distance);
+        // Preserve the conservative clearance bound after quantization.
+        obstacles[i] = rounded > distance ? std::nextafter(rounded, 0.0f) : rounded;
+        for (int dy = -1; dy <= 1 && !skeleton[i]; ++dy) {
+          const auto * neighbor_row = nearest.data() + size_t(py + dy) * pw;
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int other = neighbor_row[px + dx];
+            if (other == site) {continue;}
+            const int bx = other % pw, by = other / pw;
+            // Reject adjacent sites on the same wall. Opposing sites indicate
+            // a medial-axis ridge; a two-cell envelope needs no fragile thinning.
+            const int64_t site_dx = ax - bx, site_dy = ay - by;
+            if (site_dx * site_dx + site_dy * site_dy > 4) {
+              const double vx = px - ax, vy = py - ay;
+              const double ux = px - bx, uy = py - by;
+              if (vx * ux + vy * uy <= 0.0) {
+                skeleton[i] = 1;
+                break;
               }
             }
           }
         }
-      });
-  }
-  const auto to_skeleton = nearestSites(skeleton, w, h, thread_count, check);
-  std::vector<float> skeleton_distance(count);
-  parallelRanges(h, thread_count, check,
-    [&](int begin, int end, const auto & guarded_check) {
-      for (int y = begin; y < end; ++y) {
-        if (!guarded_check()) {return;}
-        for (unsigned int x = 0; x < w; ++x) {
-          const size_t i = size_t(y) * w + x;
-          const int site = to_skeleton[i];
-          skeleton_distance[i] = site < 0 ? std::numeric_limits<float>::infinity() :
-            static_cast<float>(siteDistance(x, y, site % int(w), site / int(w)));
-        }
       }
-    });
+    }
+  }
+  const auto to_skeleton = nearestSites(skeleton, w, h, check);
+  std::vector<float> skeleton_distance(count);
+  for (int y = 0; y < h; ++y) {
+    if (check) {check();}
+    const size_t row = size_t(y) * w;
+    int previous_site = -1, sx = 0, sy = 0;
+    for (int x = 0; x < w; ++x) {
+      const size_t i = row + x;
+      const int site = to_skeleton[i];
+      if (site < 0) {
+        skeleton_distance[i] = std::numeric_limits<float>::infinity();
+        continue;
+      }
+      if (site != previous_site) {
+        sx = site % w;
+        sy = site / w;
+        previous_site = site;
+      }
+      skeleton_distance[i] = static_cast<float>(siteDistance(x, y, sx, sy));
+    }
+  }
   occupied_ = std::move(occupied); skeleton_ = std::move(skeleton);
   obstacle_distance_ = std::move(obstacles);
   skeleton_distance_ = std::move(skeleton_distance);
