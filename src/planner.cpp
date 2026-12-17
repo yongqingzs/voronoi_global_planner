@@ -417,6 +417,13 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           if (next == start_cell || !can_cross(next)) {continue;}
           const size_t state = next * stride + (track_heading ? dir : 0);
           const double step = kDx[dir] && kDy[dir] ? diagonal_step : cardinal_step;
+          const double recorded = recorded_cost(state);
+          // The next-cell and turn penalties can only increase the candidate cost.
+          const double min_candidate = current.g +
+            step * (1.0 + current_penalty * 0.5 * penalty_scale);
+          const double min_stored =
+            sparse_records ? min_candidate : double(static_cast<float>(min_candidate));
+          if (min_stored >= recorded) {continue;}
           const double next_penalty = search_penalty(next);
           const double average_penalty = (current_penalty + next_penalty) * 0.5;
           double candidate = current.g + step * (1.0 + average_penalty * penalty_scale);
@@ -428,7 +435,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           // cost so long routes do not accumulate float rounding at every step.
           const double stored_cost =
             sparse_records ? candidate : double(static_cast<float>(candidate));
-          if (stored_cost < recorded_cost(state)) {
+          if (stored_cost < recorded) {
             enqueue(state, candidate, current.state, estimate(nx, ny));
           }
         }
