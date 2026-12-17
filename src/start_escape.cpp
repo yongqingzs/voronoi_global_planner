@@ -54,12 +54,72 @@ bool connectorClear(Point start, int x, int y, int end_x, int end_y, const Block
 struct SearchCell
 {
   int x, y;
-  int64_t distance_squared;
+  double distance_squared;
   bool operator<(const SearchCell & other) const
   {
     return distance_squared > other.distance_squared;
   }
 };
+
+enum class EscapeEndpoint {Start, Goal};
+
+std::optional<unsigned int> findEscapeCell(
+  const nav2_costmap_2d::Costmap2D & map, Point pose, int source_x, int source_y,
+  double radius, bool allow_unknown, EscapeEndpoint endpoint, const Check & check)
+{
+  const double resolution = map.getResolution();
+  const double max_cells = std::nextafter(
+    radius / resolution, std::numeric_limits<double>::infinity());
+  const double max_distance_squared = max_cells * max_cells;
+  const Point grid_pose{
+    (pose.x - map.getOriginX()) / resolution, (pose.y - map.getOriginY()) / resolution};
+  // Start escape uses the source cell center for its radius and ranking.
+  const bool from_start = endpoint == EscapeEndpoint::Start;
+  const Point reference = from_start ? Point{source_x + 0.5, source_y + 0.5} : grid_pose;
+  const int width = map.getSizeInCellsX(), height = map.getSizeInCellsY();
+  const auto blocked = [&](int x, int y) {
+      const auto cell_cost = map.getCost(x, y);
+      return cell_cost == LETHAL_OBSTACLE || (cell_cost == NO_INFORMATION && !allow_unknown);
+    };
+
+  constexpr std::array<int, 8> dx{1, -1, 0, 0, 1, 1, -1, -1};
+  constexpr std::array<int, 8> dy{0, 0, 1, -1, 1, -1, 1, -1};
+  const size_t neighbor_count = from_start ? 4 : dx.size();
+  std::priority_queue<SearchCell> open;
+  std::unordered_set<size_t> visited;
+  open.push({source_x, source_y, 0});
+  visited.insert(map.getIndex(source_x, source_y));
+  std::optional<SearchCell> best;
+  while (!open.empty()) {
+    check();
+    const auto cell = open.top();
+    open.pop();
+    if ((!best || cell.distance_squared < best->distance_squared) &&
+      map.getCost(cell.x, cell.y) < INSCRIBED_INFLATED_OBSTACLE &&
+      (!from_start || bresenhamClear(source_x, source_y, cell.x, cell.y, blocked)) &&
+      connectorClear(grid_pose, source_x, source_y, cell.x, cell.y, blocked))
+    {
+      best = cell;
+      // The goal connector provides a route through cells at increasing
+      // distances, including diagonal steps at grid corners.
+      if (!from_start || cell.distance_squared == 1) {break;}
+    }
+    // The four-connected start search can require detours through farther cells.
+    for (size_t i = 0; i < neighbor_count; ++i) {
+      const int x = cell.x + dx[i], y = cell.y + dy[i];
+      if (x < 0 || y < 0 || x >= width || y >= height) {continue;}
+      const double offset_x = x + 0.5 - reference.x, offset_y = y + 0.5 - reference.y;
+      const double distance_squared = offset_x * offset_x + offset_y * offset_y;
+      if (distance_squared <= max_distance_squared && !blocked(x, y) &&
+        visited.insert(map.getIndex(x, y)).second)
+      {
+        open.push({x, y, distance_squared});
+      }
+    }
+  }
+  if (!best) {return std::nullopt;}
+  return map.getIndex(best->x, best->y);
+}
 }  // namespace
 
 std::optional<unsigned int> computeStartEscape(
@@ -78,53 +138,21 @@ std::optional<unsigned int> computeStartEscape(
     throw nav2_core::StartOccupied("Start occupied (cost=253, start_escape disabled)");
   }
 
-  const double resolution = map.getResolution();
-  const double max_cells = std::nextafter(
-    options.start_escape.max_radius / resolution, std::numeric_limits<double>::infinity());
-  const double max_distance_squared = max_cells * max_cells;
-  const Point grid_start{
-    (start.x - map.getOriginX()) / resolution, (start.y - map.getOriginY()) / resolution};
-  const int width = map.getSizeInCellsX(), height = map.getSizeInCellsY();
-  const auto blocked = [&](int x, int y) {
-      const auto cell_cost = map.getCost(x, y);
-      return cell_cost == LETHAL_OBSTACLE ||
-             (cell_cost == NO_INFORMATION && !options.allow_unknown);
-    };
-
-  constexpr std::array<int, 4> dx{1, -1, 0, 0}, dy{0, 0, 1, -1};
-  std::priority_queue<SearchCell> open;
-  std::unordered_set<size_t> visited;
-  open.push({static_cast<int>(sx), static_cast<int>(sy), 0});
-  visited.insert(map.getIndex(sx, sy));
-  std::optional<SearchCell> best;
-  while (!open.empty()) {
-    check();
-    const auto cell = open.top();
-    open.pop();
-    if ((!best || cell.distance_squared < best->distance_squared) &&
-      map.getCost(cell.x, cell.y) < INSCRIBED_INFLATED_OBSTACLE &&
-      bresenhamClear(sx, sy, cell.x, cell.y, blocked) &&
-      connectorClear(grid_start, sx, sy, cell.x, cell.y, blocked))
-    {
-      best = cell;
-      if (cell.distance_squared == 1) {break;}
-    }
-    // Reaching a closer cell can require a detour through cells farther away.
-    for (size_t i = 0; i < dx.size(); ++i) {
-      const int x = cell.x + dx[i], y = cell.y + dy[i];
-      if (x < 0 || y < 0 || x >= width || y >= height) {continue;}
-      const int64_t offset_x = int64_t(x) - sx, offset_y = int64_t(y) - sy;
-      const int64_t distance_squared = offset_x * offset_x + offset_y * offset_y;
-      if (distance_squared <= max_distance_squared && !blocked(x, y) &&
-        visited.insert(map.getIndex(x, y)).second)
-      {
-        open.push({x, y, distance_squared});
-      }
-    }
-  }
-  if (!best) {
+  auto escaped = findEscapeCell(
+    map, start, sx, sy, options.start_escape.max_radius, options.allow_unknown,
+    EscapeEndpoint::Start, check);
+  if (!escaped) {
     throw nav2_core::StartOccupied("Start occupied (cost=253, no escape within radius)");
   }
-  return map.getIndex(best->x, best->y);
+  return escaped;
+}
+
+std::optional<unsigned int> computeGoalEscape(
+  const nav2_costmap_2d::Costmap2D & map, Point goal, unsigned int gx, unsigned int gy,
+  const Options & options, const Check & check)
+{
+  return findEscapeCell(
+    map, goal, gx, gy, std::max(options.tolerance, options.goal_escape.max_radius),
+    options.allow_unknown, EscapeEndpoint::Goal, check);
 }
 }  // namespace voronoi_global_planner

@@ -67,6 +67,9 @@ void Options::validate() const
   if (!std::isfinite(start_escape.max_radius) || start_escape.max_radius < 0.0) {
     throw std::invalid_argument("start_escape.max_radius must be finite and non-negative");
   }
+  if (!std::isfinite(goal_escape.max_radius) || goal_escape.max_radius < 0.0) {
+    throw std::invalid_argument("goal_escape.max_radius must be finite and non-negative");
+  }
   const std::vector<double> nonnegative{tolerance, cost_travel_multiplier, voronoi_weight,
     clearance_weight, turn_penalty};
   for (double v : nonnegative) {
@@ -170,7 +173,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   auto safety_options = o.straightening;
   safety_options.allow_unknown = o.allow_unknown;
   safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
-  const size_t goal_cell = size_t(gy) * w + gx;
+  size_t goal_cell = size_t(gy) * w + gx;
   const auto traversable = [&](size_t cell) {
       const auto cost = costs[cell];
       return cost == nav2_costmap_2d::NO_INFORMATION ? o.allow_unknown :
@@ -179,9 +182,22 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   const auto start_cost = costs[start_cell];
   const bool escape_post_start =
     start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost;
-  const bool goal_traversable = traversable(goal_cell);
+  bool goal_traversable = traversable(goal_cell);
   if (!goal_traversable && o.tolerance == 0.0) {
     throw nav2_core::GoalOccupied("Voronoi goal center is blocked");
+  }
+  if (costs[goal_cell] == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE &&
+    o.tolerance > 0.0 && o.goal_escape.enabled)
+  {
+    if (const auto escaped_cell = computeGoalEscape(map, goal, gx, gy, o, check)) {
+      goal_cell = *escaped_cell;
+      gx = goal_cell % w;
+      gy = goal_cell / w;
+      map.mapToWorld(gx, gy, goal.x, goal.y);
+      goal_traversable = true;
+      result.escaped_goal = goal;
+      result.used_tolerance = true;
+    }
   }
   if (distance(start, goal) < kEpsilon && goal_traversable) {
     result.points = {start};
@@ -336,7 +352,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       terminal = current.state;
       break;
     }
-    if (o.tolerance > 0.0) {
+    if (o.tolerance > 0.0 && !result.escaped_goal) {
       const double error = distance(current.state == root ? start : center(cell), goal);
       if (error <= o.tolerance + kEpsilon && error < best_error) {
         if (best == missing) {first_approach_expansion = result.grid_expanded;}
@@ -381,7 +397,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     }
   }
   result.grid_search_ms = elapsedMs(search_started);
-  if (terminal == missing) {
+  const bool reached_target = terminal != missing;
+  if (!reached_target) {
     if (best == missing) {
       throw nav2_core::NoValidPathCouldBeFound("Start and goal are in disconnected grid regions");
     }
@@ -402,14 +419,14 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   }
   std::reverse(raw.begin(), raw.end());
   const bool start_connector = !raw.empty() && distance(raw.front(), start) >= kEpsilon;
-  const bool goal_connector = !result.used_tolerance &&
+  const bool goal_connector = reached_target &&
     (raw.empty() || distance(raw.back(), goal) >= kEpsilon);
   if (raw.empty() || start_connector) {
     raw.insert(raw.begin(), start);
   } else {
     raw.front() = start;
   }
-  if (!result.used_tolerance) {
+  if (reached_target) {
     if (goal_connector) {raw.push_back(goal);} else {raw.back() = goal;}
   }
   const auto final_yaw = [&](const std::vector<Point> & points) {

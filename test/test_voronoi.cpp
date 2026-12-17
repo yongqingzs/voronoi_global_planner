@@ -6,6 +6,7 @@
 #include <vector>
 #include "gtest/gtest.h"
 #include "nav2_core/planner_exceptions.hpp"
+#include "nav2_costmap_2d/cost_values.hpp"
 #include "voronoi_global_planner/planner.hpp"
 
 using nav2_costmap_2d::Costmap2D;
@@ -340,11 +341,109 @@ TEST(VoronoiPlanner, GoalToleranceReturnsAReachableNearbyCell)
   o.tolerance = 0.5; o.max_on_approach_iterations = 100;
   const auto result = planner.plan(map, rectangle(), {1.05, 1.55}, 0, {3.55, 1.55}, 0, o);
   EXPECT_GT(result.grid_expanded, 0u);
+  EXPECT_FALSE(result.escaped_goal);
   EXPECT_TRUE(result.used_tolerance);
   EXPECT_LE(std::hypot(result.points.back().x - 3.55, result.points.back().y - 1.55), 0.5 + 1e-9);
   unsigned int x, y;
   ASSERT_TRUE(map.worldToMap(result.points.back().x, result.points.back().y, x, y));
   EXPECT_LT(map.getCost(x, y), 253);
+}
+
+TEST(VoronoiPlanner, InscribedGoalEscapesBeyondTolerance)
+{
+  Costmap2D map(60, 40, 0.05, 0, 0);
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+    for (unsigned int x = 30; x < map.getSizeInCellsX(); ++x) {
+      map.setCost(x, y, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+    }
+  }
+  Point goal, escaped;
+  map.mapToWorld(34, 20, goal.x, goal.y);
+  map.mapToWorld(29, 20, escaped.x, escaped.y);
+  ASSERT_NEAR(goal.x - escaped.x, 0.25, 1e-9);
+  const Point start{0.525, escaped.y};
+  const auto footprint = rectangle(0.01, 0.01);
+  Planner planner;
+  auto o = options();
+  o.tolerance = 0.1;
+  for (bool grid_first : {true, false}) {
+    o.try_grid_path_first = grid_first;
+    const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+    ASSERT_TRUE(result.escaped_goal);
+    EXPECT_TRUE(result.used_tolerance);
+    EXPECT_DOUBLE_EQ(result.escaped_goal->x, escaped.x);
+    EXPECT_DOUBLE_EQ(result.escaped_goal->y, escaped.y);
+    ASSERT_FALSE(result.points.empty());
+    EXPECT_DOUBLE_EQ(result.points.back().x, escaped.x);
+    EXPECT_DOUBLE_EQ(result.points.back().y, escaped.y);
+  }
+
+  // Even when A* starts in the target cell, the route ends at its center.
+  const Point off_center_start{escaped.x - 0.01, escaped.y};
+  const auto same_cell = planner.plan(map, footprint, off_center_start, 0, goal, 0, o);
+  ASSERT_FALSE(same_cell.points.empty());
+  EXPECT_DOUBLE_EQ(same_cell.points.front().x, off_center_start.x);
+  EXPECT_DOUBLE_EQ(same_cell.points.back().x, escaped.x);
+
+  o.goal_escape.enabled = false;
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
+  o.goal_escape.enabled = true;
+  o.goal_escape.max_radius = 0.2;
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
+  o.tolerance = 0.3;
+  EXPECT_TRUE(planner.plan(map, footprint, start, 0, goal, 0, o).escaped_goal);
+}
+
+TEST(VoronoiPlanner, InscribedGoalWithZeroToleranceIsOccupied)
+{
+  Costmap2D map(40, 30, 0.05, 0, 0);
+  map.setCost(30, 15, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+  Planner planner;
+  EXPECT_THROW(planner.plan(map, rectangle(), {0.525, 0.775}, 0, {1.525, 0.775}, 0, options()),
+    nav2_core::GoalOccupied);
+}
+
+TEST(VoronoiPlanner, GoalEscapeRejectsLethalGoalAndBlockedConnectors)
+{
+  using nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+  using nav2_costmap_2d::LETHAL_OBSTACLE;
+  using nav2_costmap_2d::NO_INFORMATION;
+  Costmap2D map(40, 30, 0.05, 0, 0, INSCRIBED_INFLATED_OBSTACLE);
+  for (unsigned int x = 10; x <= 25; ++x) {map.setCost(x, 15, 0);}
+  const Point start{0.525, 0.775}, goal{1.525, 0.775};
+  const auto footprint = rectangle(0.01, 0.01);
+  Planner planner;
+  auto o = options();
+  o.tolerance = 0.1;
+  for (auto blocked : {LETHAL_OBSTACLE, NO_INFORMATION}) {
+    map.setCost(30, 15, blocked);
+    EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+      nav2_core::NoValidPathCouldBeFound);
+
+    map.setCost(30, 15, INSCRIBED_INFLATED_OBSTACLE);
+    map.setCost(27, 15, blocked);
+    EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+      nav2_core::NoValidPathCouldBeFound);
+    map.setCost(27, 15, INSCRIBED_INFLATED_OBSTACLE);
+  }
+
+  // The replacement cell is visible from the goal but disconnected from the start.
+  map.setCost(24, 15, LETHAL_OBSTACLE);
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
+}
+
+TEST(VoronoiPlanner, ValidatesGoalEscapeRadius)
+{
+  auto o = options();
+  for (double radius : {-0.1, std::numeric_limits<double>::infinity(),
+    std::numeric_limits<double>::quiet_NaN()})
+  {
+    o.goal_escape.max_radius = radius;
+    EXPECT_THROW(o.validate(), std::invalid_argument);
+  }
 }
 
 TEST(VoronoiPlanner, HighCostRegionAndAlternateTopologyRemainAvailable)

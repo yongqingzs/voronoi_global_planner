@@ -92,6 +92,8 @@ void VoronoiPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & 
   get("turn_penalty", options.turn_penalty);
   get("start_escape.enabled", options.start_escape.enabled);
   get("start_escape.max_radius", options.start_escape.max_radius);
+  get("goal_escape.enabled", options.goal_escape.enabled);
+  get("goal_escape.max_radius", options.goal_escape.max_radius);
   auto & s = options.straightening;
   get("straightening.output_spacing", s.output_spacing);
   get("straightening.collision_check_step", s.collision_check_step);
@@ -207,6 +209,14 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
     const auto & original = start.pose.position;
     RCLCPP_WARN(node->get_logger(),
       "%s: start escape from (%.3f, %.3f) to (%.3f, %.3f), distance %.3f m",
+      name_.c_str(), original.x, original.y, escaped.x, escaped.y,
+      std::hypot(escaped.x - original.x, escaped.y - original.y));
+  }
+  if (result.escaped_goal) {
+    const auto & escaped = *result.escaped_goal;
+    const auto & original = goal.pose.position;
+    RCLCPP_WARN(node->get_logger(),
+      "%s: goal escape from (%.3f, %.3f) to (%.3f, %.3f), distance %.3f m",
       name_.c_str(), original.x, original.y, escaped.x, escaped.y,
       std::hypot(escaped.x - original.x, escaped.y - original.y));
   }

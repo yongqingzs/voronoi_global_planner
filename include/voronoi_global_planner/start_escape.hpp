@@ -11,6 +11,11 @@ namespace voronoi_global_planner
 std::optional<unsigned int> computeStartEscape(
   const nav2_costmap_2d::Costmap2D & map, Point start, unsigned int sx, unsigned int sy,
   const Options & options, const Check & check);
+
+// The caller supplies a validated map and an enabled escape from a cost-253 goal.
+std::optional<unsigned int> computeGoalEscape(
+  const nav2_costmap_2d::Costmap2D & map, Point goal, unsigned int gx, unsigned int gy,
+  const Options & options, const Check & check);
 }  // namespace voronoi_global_planner
 
 #endif  // VORONOI_GLOBAL_PLANNER__START_ESCAPE_HPP_

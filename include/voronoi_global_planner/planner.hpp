@@ -62,6 +62,12 @@ struct StartEscapeOptions
   double max_radius{0.4};
 };
 
+struct GoalEscapeOptions
+{
+  bool enabled{true};
+  double max_radius{0.4};
+};
+
 struct Options
 {
   Options()
@@ -84,6 +90,7 @@ struct Options
   double influence_distance{2.0};
   double turn_penalty{0.05};
   StartEscapeOptions start_escape;
+  GoalEscapeOptions goal_escape;
   PathProcessingOptions straightening;
   void validate() const;
 };
@@ -98,6 +105,7 @@ struct Result
   double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, postprocess_ms{0.0};
   std::string fallback_reason;
   std::optional<Point> escaped_start;
+  std::optional<Point> escaped_goal;
 };
 
 // One instance per plugin, protected by its lifecycle/plan mutex.
