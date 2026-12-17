@@ -107,7 +107,76 @@ TEST_F(StartEscapeTest, RejectsOffCenterConnectorThatCrossesLethalCell)
   EXPECT_DOUBLE_EQ(result.escaped_start->y, goal.y);
 }
 
-TEST_F(StartEscapeTest, RejectsEscapeBeyondRadiusOrSurroundedByLethalCells)
+TEST_F(StartEscapeTest, PrependsResampledEscapeAroundLethalCorner)
+{
+  for (unsigned int y = 14; y <= 17; ++y) {
+    for (unsigned int x = 14; x <= 20; ++x) {
+      map.setCost(x, y, LETHAL_OBSTACLE);
+    }
+  }
+  map.setCost(15, 15, INSCRIBED_INFLATED_OBSTACLE);
+  map.setCost(15, 16, INSCRIBED_INFLATED_OBSTACLE);
+  map.setCost(16, 16, INSCRIBED_INFLATED_OBSTACLE);
+  for (unsigned int x = 17; x <= 19; ++x) {map.setCost(x, 16, FREE_SPACE);}
+  const Point escaped = center(map, 17, 16);
+  const Point goal = center(map, 19, 16);
+  options.start_escape.max_radius = 0.12;
+  start.x += 0.01;
+  const std::vector<Point> waypoints{
+    start, center(map, 15, 15), center(map, 15, 16), center(map, 16, 16), escaped};
+  for (double spacing : {0.02, 0.2}) {
+    options.straightening.output_spacing = spacing;
+    const auto result = plan(goal);
+    ASSERT_TRUE(result.escaped_start);
+    EXPECT_DOUBLE_EQ(result.escaped_start->x, escaped.x);
+    EXPECT_DOUBLE_EQ(result.escaped_start->y, escaped.y);
+    size_t index = 0;
+    for (size_t i = 0; i < waypoints.size(); ++i) {
+      SCOPED_TRACE(i);
+      ASSERT_LT(index, result.points.size());
+      EXPECT_DOUBLE_EQ(result.points[index].x, waypoints[i].x);
+      EXPECT_DOUBLE_EQ(result.points[index].y, waypoints[i].y);
+      if (i + 1 < waypoints.size()) {
+        const double length = std::hypot(
+          waypoints[i + 1].x - waypoints[i].x, waypoints[i + 1].y - waypoints[i].y);
+        index += static_cast<size_t>(std::ceil(length / spacing));
+      }
+    }
+    for (size_t i = 0; i <= index; ++i) {
+      unsigned int x, y;
+      ASSERT_TRUE(map.worldToMap(result.points[i].x, result.points[i].y, x, y));
+      EXPECT_NE(map.getCost(x, y), LETHAL_OBSTACLE);
+    }
+    EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+    EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+  }
+  map.setCost(15, 16, NO_INFORMATION);
+  options.allow_unknown = false;
+  expectOccupied(goal, "Start occupied (cost=253, no escape within radius)");
+  options.allow_unknown = true;
+  EXPECT_TRUE(plan(goal).escaped_start);
+}
+
+TEST_F(StartEscapeTest, RejectsDetourThatLeavesRadius)
+{
+  for (unsigned int y = 14; y <= 17; ++y) {
+    for (unsigned int x = 14; x <= 18; ++x) {
+      map.setCost(x, y, LETHAL_OBSTACLE);
+    }
+  }
+  map.setCost(15, 15, INSCRIBED_INFLATED_OBSTACLE);
+  for (unsigned int x = 15; x <= 17; ++x) {
+    map.setCost(x, 16, INSCRIBED_INFLATED_OBSTACLE);
+  }
+  const Point goal = center(map, 17, 15);
+  map.setCost(17, 15, FREE_SPACE);
+  options.start_escape.max_radius = 0.1;
+  expectOccupied(goal, "Start occupied (cost=253, no escape within radius)");
+  options.start_escape.max_radius = 0.12;
+  EXPECT_TRUE(plan(goal).escaped_start);
+}
+
+TEST_F(StartEscapeTest, RejectsEscapeBeyondRadius)
 {
   const Point goal = center(map, 15, 24);
   map.setCost(15, 24, FREE_SPACE);
@@ -119,12 +188,18 @@ TEST_F(StartEscapeTest, RejectsEscapeBeyondRadiusOrSurroundedByLethalCells)
   EXPECT_DOUBLE_EQ(boundary.escaped_start->y, center(map, 15, 23).y);
   options.start_escape.max_radius = 0.0;
   expectOccupied(goal, message);
-  options.start_escape.max_radius = 0.4;
-  map.setCost(14, 15, LETHAL_OBSTACLE);
-  map.setCost(16, 15, LETHAL_OBSTACLE);
-  map.setCost(15, 14, LETHAL_OBSTACLE);
-  map.setCost(15, 16, LETHAL_OBSTACLE);
-  expectOccupied(goal, message);
+}
+
+TEST_F(StartEscapeTest, RejectsStartEnclosedByLethalCells)
+{
+  for (unsigned int y = 14; y <= 16; ++y) {
+    for (unsigned int x = 14; x <= 16; ++x) {
+      map.setCost(x, y, LETHAL_OBSTACLE);
+    }
+  }
+  map.setCost(15, 15, INSCRIBED_INFLATED_OBSTACLE);
+  map.setCost(17, 15, FREE_SPACE);
+  expectOccupied(center(map, 17, 15), "Start occupied (cost=253, no escape within radius)");
 }
 
 TEST_F(StartEscapeTest, RejectsInscribedStartWhenDisabled)
@@ -156,6 +231,9 @@ TEST_F(StartEscapeTest, UnknownPolicyAppliesToStartAndConnector)
 
   map.setCost(15, 15, INSCRIBED_INFLATED_OBSTACLE);
   map.setCost(16, 15, NO_INFORMATION);
+  map.setCost(14, 15, LETHAL_OBSTACLE);
+  map.setCost(15, 14, LETHAL_OBSTACLE);
+  map.setCost(15, 16, LETHAL_OBSTACLE);
   options.allow_unknown = false;
   expectOccupied(goal, "Start occupied (cost=253, no escape within radius)");
   options.allow_unknown = true;

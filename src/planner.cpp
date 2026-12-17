@@ -119,33 +119,52 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   VoronoiField::validateGeometry(map);
   Result result;
   const auto w = map.getSizeInCellsX(), h = map.getSizeInCellsY();
+  const auto center = [&](size_t cell) {
+      Point p;
+      map.mapToWorld(cell % w, cell / w, p.x, p.y); return p;
+    };
   unsigned int sx, sy, gx, gy;
   if (!map.worldToMap(start.x, start.y, sx, sy)) {
     throw nav2_core::StartOutsideMapBounds("Voronoi start is outside the costmap");
   }
   const auto original_start = start;
   auto start_cell = size_t(sy) * w + sx;
-  if (const auto escaped_cell = computeStartEscape(map, start, sx, sy, o, check)) {
-    start_cell = *escaped_cell;
-    map.mapToWorld(start_cell % w, start_cell / w, start.x, start.y);
+  const auto escape = computeStartEscape(map, start, sx, sy, o, check);
+  if (escape) {
+    start_cell = escape->cell;
+    start = center(start_cell);
     result.escaped_start = start;
   }
   const auto prepend_escape = [&]() {
-      if (!result.escaped_start) {return;}
-      const double length = distance(original_start, start);
-      const double segments = std::max(1.0, std::ceil(length / o.straightening.output_spacing));
+      if (!escape) {return;}
       std::vector<Point> points;
-      if (segments >= static_cast<double>(points.max_size() - result.points.size())) {
-        throw nav2_core::PlannerException("Start escape connector exceeds maximum path size");
-      }
-      const auto steps = static_cast<size_t>(segments);
-      points.reserve(steps + result.points.size());
-      for (size_t i = 0; i < steps; ++i) {
-        check();
-        const double t = static_cast<double>(i) / steps;
-        points.push_back({
-          original_start.x + t * (start.x - original_start.x),
-          original_start.y + t * (start.y - original_start.y)});
+      Point previous = original_start;
+      // Sample each leg separately to retain every bend in the connector.
+      const auto append_leg = [&](Point end) {
+          const double length = distance(previous, end);
+          const double segments = std::max(1.0, std::ceil(length / o.straightening.output_spacing));
+          if (segments >=
+            static_cast<double>(points.max_size() - result.points.size() - points.size()))
+          {
+            throw nav2_core::PlannerException("Start escape connector exceeds maximum path size");
+          }
+          const auto steps = static_cast<size_t>(segments);
+          for (size_t i = 0; i < steps; ++i) {
+            check();
+            const double t = static_cast<double>(i) / steps;
+            points.push_back({
+              previous.x + t * (end.x - previous.x),
+              previous.y + t * (end.y - previous.y)});
+          }
+          previous = end;
+        };
+      if (escape->path_cells.empty()) {
+        append_leg(start);
+      } else {
+        for (const auto cell : escape->path_cells) {
+          const auto end = center(cell);
+          if (end.x != previous.x || end.y != previous.y) {append_leg(end);}
+        }
       }
       points.insert(points.end(), result.points.begin(), result.points.end());
       result.points = std::move(points);
@@ -212,11 +231,6 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     check();
     return result;
   }
-
-  const auto center = [&](size_t cell) {
-      Point p;
-      map.mapToWorld(cell % w, cell / w, p.x, p.y); return p;
-    };
 
   // Share the medial-axis potential with postprocessing so shortcuts retain
   // the corridor preference even on maps without an InflationLayer.

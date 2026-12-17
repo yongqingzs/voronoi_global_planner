@@ -1,12 +1,13 @@
 // Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
 #include "voronoi_global_planner/start_escape.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <queue>
-#include <unordered_set>
+#include <unordered_map>
 #include "nav2_core/planner_exceptions.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 
@@ -63,7 +64,7 @@ struct SearchCell
 
 enum class EscapeEndpoint {Start, Goal};
 
-std::optional<unsigned int> findEscapeCell(
+std::optional<StartEscapeResult> findEscape(
   const nav2_costmap_2d::Costmap2D & map, Point pose, int source_x, int source_y,
   double radius, bool allow_unknown, EscapeEndpoint endpoint, const Check & check)
 {
@@ -85,44 +86,62 @@ std::optional<unsigned int> findEscapeCell(
   constexpr std::array<int, 8> dx{1, -1, 0, 0, 1, 1, -1, -1};
   constexpr std::array<int, 8> dy{0, 0, 1, -1, 1, -1, 1, -1};
   const size_t neighbor_count = from_start ? 4 : dx.size();
+  const auto source = map.getIndex(source_x, source_y);
   std::priority_queue<SearchCell> open;
-  std::unordered_set<size_t> visited;
+  std::unordered_map<unsigned int, unsigned int> parents;
   open.push({source_x, source_y, 0});
-  visited.insert(map.getIndex(source_x, source_y));
+  parents.emplace(source, source);
   std::optional<SearchCell> best;
+  std::optional<SearchCell> closest_reachable;
   while (!open.empty()) {
     check();
     const auto cell = open.top();
     open.pop();
-    if ((!best || cell.distance_squared < best->distance_squared) &&
-      map.getCost(cell.x, cell.y) < INSCRIBED_INFLATED_OBSTACLE &&
-      (!from_start || bresenhamClear(source_x, source_y, cell.x, cell.y, blocked)) &&
-      connectorClear(grid_pose, source_x, source_y, cell.x, cell.y, blocked))
-    {
-      best = cell;
-      // The goal connector provides a route through cells at increasing
-      // distances, including diagonal steps at grid corners.
-      if (!from_start || cell.distance_squared == 1) {break;}
+    if (map.getCost(cell.x, cell.y) < INSCRIBED_INFLATED_OBSTACLE) {
+      if ((!best || cell.distance_squared < best->distance_squared) &&
+        (!from_start || bresenhamClear(source_x, source_y, cell.x, cell.y, blocked)) &&
+        connectorClear(grid_pose, source_x, source_y, cell.x, cell.y, blocked))
+      {
+        best = cell;
+        // The goal connector provides a route through cells at increasing
+        // distances, including diagonal steps at grid corners.
+        if (!from_start || cell.distance_squared == 1) {break;}
+      }
+      if (from_start &&
+        (!closest_reachable || cell.distance_squared < closest_reachable->distance_squared))
+      {
+        closest_reachable = cell;
+      }
     }
     // The four-connected start search can require detours through farther cells.
+    const auto parent = map.getIndex(cell.x, cell.y);
     for (size_t i = 0; i < neighbor_count; ++i) {
       const int x = cell.x + dx[i], y = cell.y + dy[i];
       if (x < 0 || y < 0 || x >= width || y >= height) {continue;}
       const double offset_x = x + 0.5 - reference.x, offset_y = y + 0.5 - reference.y;
       const double distance_squared = offset_x * offset_x + offset_y * offset_y;
       if (distance_squared <= max_distance_squared && !blocked(x, y) &&
-        visited.insert(map.getIndex(x, y)).second)
+        parents.emplace(map.getIndex(x, y), parent).second)
       {
         open.push({x, y, distance_squared});
       }
     }
   }
-  if (!best) {return std::nullopt;}
-  return map.getIndex(best->x, best->y);
+  if (best) {return StartEscapeResult{map.getIndex(best->x, best->y), {}};}
+  if (!closest_reachable) {return std::nullopt;}
+
+  StartEscapeResult escape{map.getIndex(closest_reachable->x, closest_reachable->y), {}};
+  for (auto cell = escape.cell; cell != source; cell = parents.at(cell)) {
+    check();
+    escape.path_cells.push_back(cell);
+  }
+  escape.path_cells.push_back(source);
+  std::reverse(escape.path_cells.begin(), escape.path_cells.end());
+  return escape;
 }
 }  // namespace
 
-std::optional<unsigned int> computeStartEscape(
+std::optional<StartEscapeResult> computeStartEscape(
   const nav2_costmap_2d::Costmap2D & map, Point start, unsigned int sx, unsigned int sy,
   const Options & options, const Check & check)
 {
@@ -138,7 +157,7 @@ std::optional<unsigned int> computeStartEscape(
     throw nav2_core::StartOccupied("Start occupied (cost=253, start_escape disabled)");
   }
 
-  auto escaped = findEscapeCell(
+  auto escaped = findEscape(
     map, start, sx, sy, options.start_escape.max_radius, options.allow_unknown,
     EscapeEndpoint::Start, check);
   if (!escaped) {
@@ -151,8 +170,10 @@ std::optional<unsigned int> computeGoalEscape(
   const nav2_costmap_2d::Costmap2D & map, Point goal, unsigned int gx, unsigned int gy,
   const Options & options, const Check & check)
 {
-  return findEscapeCell(
+  const auto escaped = findEscape(
     map, goal, gx, gy, std::max(options.tolerance, options.goal_escape.max_radius),
     options.allow_unknown, EscapeEndpoint::Goal, check);
+  if (!escaped) {return std::nullopt;}
+  return escaped->cell;
 }
 }  // namespace voronoi_global_planner

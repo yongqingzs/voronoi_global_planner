@@ -6,9 +6,17 @@
 
 namespace voronoi_global_planner
 {
+struct StartEscapeResult
+{
+  unsigned int cell;
+  // A fallback path includes the source and destination cells in order.
+  // An empty path uses the direct connector to cell.
+  std::vector<unsigned int> path_cells;
+};
+
 // The caller supplies a validated map and the cell containing start. Returns
-// the escape cell index for cost 253, or throws StartOccupied for a blocked start.
-std::optional<unsigned int> computeStartEscape(
+// an escape route for cost 253, or throws StartOccupied for a blocked start.
+std::optional<StartEscapeResult> computeStartEscape(
   const nav2_costmap_2d::Costmap2D & map, Point start, unsigned int sx, unsigned int sy,
   const Options & options, const Check & check);
 
