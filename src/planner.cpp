@@ -55,6 +55,19 @@ struct GridCostReset
     touched_cells.clear();
   }
 };
+
+std::vector<Point> tryDirectContinuation(const PathProcessor & safety,
+  const std::vector<Point> & route, double start_yaw, double max_shortcut_length,
+  const std::function<double(const std::vector<Point> &)> & final_yaw)
+{
+  if (route.size() <= 2 || distance(route.front(), route.back()) > max_shortcut_length) {
+    return {};
+  }
+  // A cell-center detour can clip the obstacle beside the handoff pose.
+  auto direct = safety.resample({route.front(), route.back()});
+  if (!safety.validPath(direct, start_yaw, final_yaw(direct))) {return {};}
+  return direct;
+}
 }  // namespace
 
 bool Planner::Entry::operator<(const Entry & other) const
@@ -86,6 +99,75 @@ void Options::validate() const
   {
     throw std::invalid_argument("Invalid Voronoi iteration limit/combined weights");
   }
+}
+
+std::optional<Planner::FootprintEscape> Planner::computeFootprintEscape(
+  const nav2_costmap_2d::Costmap2D & map,
+  const std::vector<geometry_msgs::msg::Point> & footprint,
+  Point start, double start_yaw, size_t start_cell, Point goal,
+  const StartEscapeOptions & options, const PathProcessingOptions & safety_options,
+  const Check & check)
+{
+  const auto guarded_cancel = [&]() {check(); return false;};
+  // Identify the cells touched by the footprint at the input pose.
+  auto footprint_options = safety_options;
+  footprint_options.min_clearance = 0.0;
+  PathProcessor footprint_check(map, footprint, footprint_options, guarded_cancel);
+  std::vector<size_t> initial_overlaps;
+  footprint_check.validPose(start, start_yaw, 0.0, start_cell, &initial_overlaps);
+  if (initial_overlaps.empty()) {return std::nullopt;}
+
+  if (!options.enabled || options.max_radius == 0.0) {
+    throw nav2_core::StartOccupied("Start footprint blocked (start escape disabled)");
+  }
+  if (std::any_of(initial_overlaps.begin(), initial_overlaps.end(), [&](size_t cell) {
+      return map.getCost(cell) != nav2_costmap_2d::LETHAL_OBSTACLE;
+    }))
+  {
+    throw nav2_core::StartOccupied("Start footprint blocked by unknown space");
+  }
+  std::sort(initial_overlaps.begin(), initial_overlaps.end());
+
+  // The connector may overlap the initial lethal cells while translating at the input yaw.
+  // The handoff pose must meet the normal safety limits.
+  PathProcessor safety(map, footprint, safety_options, guarded_cancel);
+  auto departure_options = safety_options;
+  departure_options.max_center_cost = nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+  PathProcessor departure(map, footprint, departure_options, guarded_cancel);
+  const Point forward{std::cos(start_yaw), std::sin(start_yaw)};
+  const double preference = (goal.x - start.x) * forward.x + (goal.y - start.y) * forward.y;
+  const double direction = preference < 0.0 ? -1.0 : 1.0;
+  const double step = departure.step_;
+  const double resolution = map.getResolution();
+  const double limit = std::min(options.max_radius,
+    std::hypot(map.getSizeInCellsX() * resolution, map.getSizeInCellsY() * resolution));
+  std::optional<Point> cleared;
+  bool clear_turn = false;
+  for (double length = std::min(step, limit); ; length = std::min(length + step, limit)) {
+    check();
+    for (const double sign : {direction, -direction}) {
+      const Point candidate{
+        start.x + sign * length * forward.x, start.y + sign * length * forward.y};
+      if (!safety.validPose(candidate, start_yaw) ||
+        !departure.validFootprintEscape(start, candidate, start_yaw, initial_overlaps))
+      {
+        continue;
+      }
+      if (!cleared) {cleared = candidate;}
+      // Prefer a handoff that can turn toward the goal. Keep the shortest clear
+      // translation available for the grid route if no such handoff exists.
+      clear_turn = safety.validRotation(candidate, start_yaw, heading(candidate, goal));
+      if (clear_turn) {
+        cleared = candidate;
+        break;
+      }
+    }
+    if (clear_turn || length == limit) {break;}
+  }
+  if (!cleared) {
+    throw nav2_core::StartOccupied("Start footprint blocked (no escape within radius)");
+  }
+  return FootprintEscape{*cleared, *safety.cellAt(*cleared)};
 }
 
 Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
@@ -129,14 +211,35 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   }
   const auto original_start = start;
   auto start_cell = size_t(sy) * w + sx;
-  const auto escape = computeStartEscape(map, start, sx, sy, o, check);
+  const auto start_cost = map.getCost(sx, sy);
+  if (start_cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+    (start_cost == nav2_costmap_2d::NO_INFORMATION && !o.allow_unknown))
+  {
+    computeStartEscape(map, start, sx, sy, o, check);
+  }
+  if (!map.worldToMap(goal.x, goal.y, gx, gy)) {
+    throw nav2_core::GoalOutsideMapBounds("Voronoi goal is outside the costmap");
+  }
+  auto safety_options = o.straightening;
+  safety_options.allow_unknown = o.allow_unknown;
+  safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
+  const auto footprint_escape = computeFootprintEscape(
+    map, footprint, start, start_yaw, start_cell, goal, o.start_escape, safety_options, check);
+  std::optional<StartEscapeResult> escape;
+  if (footprint_escape) {
+    start = footprint_escape->point;
+    start_cell = footprint_escape->cell;
+    result.escaped_start = start;
+  } else {
+    escape = computeStartEscape(map, start, sx, sy, o, check);
+  }
   if (escape) {
     start_cell = escape->cell;
     start = center(start_cell);
     result.escaped_start = start;
   }
   const auto prepend_escape = [&]() {
-      if (!escape) {return;}
+      if (!escape && !footprint_escape) {return;}
       std::vector<Point> points;
       Point previous = original_start;
       // Sample each leg separately to retain every bend in the connector.
@@ -158,7 +261,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           }
           previous = end;
         };
-      if (escape->path_cells.empty()) {
+      if (footprint_escape || escape->path_cells.empty()) {
         append_leg(start);
       } else {
         for (const auto cell : escape->path_cells) {
@@ -166,12 +269,10 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           if (end.x != previous.x || end.y != previous.y) {append_leg(end);}
         }
       }
+      if (footprint_escape) {result.footprint_escape_poses = points.size() + 1;}
       points.insert(points.end(), result.points.begin(), result.points.end());
       result.points = std::move(points);
     };
-  if (!map.worldToMap(goal.x, goal.y, gx, gy)) {
-    throw nav2_core::GoalOutsideMapBounds("Voronoi goal is outside the costmap");
-  }
   const size_t count = size_t(w) * h;
   // Bound retained storage when switching between large and small maps.
   auto & work = workspace_;
@@ -192,9 +293,6 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     }
     if (result.field_rebuilt) {work.guidance_options.reset();}
   }
-  auto safety_options = o.straightening;
-  safety_options.allow_unknown = o.allow_unknown;
-  safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
   size_t goal_cell = size_t(gy) * w + gx;
   const auto traversable = [&](size_t cell) {
       const auto cost = costs[cell];
@@ -545,9 +643,10 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   result.raw_points = raw.size();
 
   const auto post_started = Clock::now();
-  const auto start_cost = costs[start_cell];
+  const auto route_start_cost = costs[start_cell];
   const bool escape_post_start =
-    start_cost != nav2_costmap_2d::NO_INFORMATION && start_cost > safety_options.max_center_cost;
+    route_start_cost != nav2_costmap_2d::NO_INFORMATION &&
+    route_start_cost > safety_options.max_center_cost;
   try {
     auto post_options = safety_options;
     post_options.cost_travel_multiplier = total_weight;
@@ -587,15 +686,28 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
 
   check();
   result.final_yaw = final_yaw(raw);
-  if (result.used_inscribed_fallback) {
+  if (result.used_inscribed_fallback || footprint_escape) {
     PathProcessor safety(map, footprint, safety_options, guarded_cancel);
     if (!safety.validPath(raw, start_yaw, result.final_yaw)) {
-      throw nav2_core::NoValidPathCouldBeFound(
-              "Inscribed fallback failed swept-footprint validation: " + safety.lastFailure());
+      const auto raw_failure = safety.lastFailure();
+      if (footprint_escape) {
+        result.points = tryDirectContinuation(
+          safety, raw, start_yaw, safety_options.max_shortcut_length, final_yaw);
+      }
+      if (result.points.empty()) {
+        throw nav2_core::NoValidPathCouldBeFound(
+                std::string(footprint_escape ?
+                "Route after start footprint escape failed swept-footprint validation: " :
+                "Inscribed fallback failed swept-footprint validation: ") + raw_failure);
+      }
+      result.final_yaw = final_yaw(result.points);
+      result.fallback_reason.clear();
     }
   }
-  result.points = std::move(raw);
-  result.used_fallback = true;
+  if (result.points.empty()) {
+    result.points = std::move(raw);
+    result.used_fallback = true;
+  }
   result.postprocess_ms = elapsedMs(post_started);
   prepend_escape();
   check();

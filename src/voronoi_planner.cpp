@@ -197,10 +197,11 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
     footprint = costmap_ros_->getRobotFootprint();
     snapshot_ms = std::chrono::duration<double, std::milli>(Clock::now() - locked).count();
   }
+  const double start_yaw = yawOf(start.pose.orientation);
   Result result;
   try {
     result = planner_->plan(snapshot, footprint,
-      {start.pose.position.x, start.pose.position.y}, yawOf(start.pose.orientation),
+      {start.pose.position.x, start.pose.position.y}, start_yaw,
       {goal.pose.position.x, goal.pose.position.y}, yawOf(goal.pose.orientation), options, cancel_checker);
   } catch (const std::invalid_argument & e) {
     throw nav2_core::PlannerException(e.what());
@@ -232,7 +233,11 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
   }
   nav_msgs::msg::Path path;
   path.header.frame_id = frame; path.header.stamp = node->now();
-  path.poses.reserve(result.points.size());
+  path.poses.reserve(result.points.size() + (result.footprint_escape_poses ? 1 : 0));
+  const auto set_yaw = [](geometry_msgs::msg::PoseStamped & pose, double yaw) {
+      pose.pose.orientation.z = std::sin(yaw * 0.5);
+      pose.pose.orientation.w = std::cos(yaw * 0.5);
+    };
   for (size_t i = 0; i < result.points.size(); ++i) {
     geometry_msgs::msg::PoseStamped pose;
     pose.header = path.header;
@@ -240,7 +245,18 @@ nav_msgs::msg::Path VoronoiPlanner::createPlan(const geometry_msgs::msg::PoseSta
     const double yaw = i + 1 < result.points.size() ?
       std::atan2(result.points[i + 1].y - result.points[i].y,
       result.points[i + 1].x - result.points[i].x) : result.final_yaw;
-    pose.pose.orientation.z = std::sin(yaw * 0.5); pose.pose.orientation.w = std::cos(yaw * 0.5);
+    if (i < result.footprint_escape_poses) {
+      set_yaw(pose, start_yaw);
+      path.poses.push_back(pose);
+      // Preserve the checked in-place rotation where the departure hands
+      // off to a continuation with a different yaw.
+      if (i + 1 < result.footprint_escape_poses ||
+        std::abs(std::remainder(yaw - start_yaw, 2.0 * std::acos(-1.0))) < 1e-9)
+      {
+        continue;
+      }
+    }
+    set_yaw(pose, yaw);
     path.poses.push_back(pose);
   }
   const auto & field = planner_->field();

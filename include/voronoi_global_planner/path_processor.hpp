@@ -100,7 +100,10 @@ private:
   unsigned char costAt(size_t cell) const;
   bool blocked(unsigned char cost) const;
   bool validPose(Point p, double yaw, double sweep_margin,
-    std::optional<size_t> start_cell = {}, bool * footprint_overlap = nullptr) const;
+    std::optional<size_t> start_cell = {}, std::vector<size_t> * overlaps = nullptr,
+    const std::vector<size_t> * allowed_overlaps = nullptr) const;
+  bool validFootprintEscape(Point start, Point end, double yaw,
+    const std::vector<size_t> & initial_overlaps) const;
   bool validRotation(Point p, double from, double to, bool refine = false,
     std::optional<size_t> start_cell = {}) const;
   bool validSegment(Point a, Point b, bool refine = false,

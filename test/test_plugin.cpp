@@ -39,6 +39,8 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     ASSERT_FALSE(path.poses.empty()); EXPECT_EQ(path.header.frame_id, "map");
     EXPECT_DOUBLE_EQ(path.poses.front().pose.position.x, 1.05);
     EXPECT_DOUBLE_EQ(path.poses.back().pose.position.x, 5.05);
+    ASSERT_GT(path.poses.size(), 1u);
+    EXPECT_NE(path.poses[0].pose.position, path.poses[1].pose.position);
     const std::string clearance = "GridBased.straightening.min_clearance";
     EXPECT_FALSE(node->set_parameters_atomically(
       {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("veto_test_parameter", true)}).successful);
@@ -68,12 +70,28 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     EXPECT_THROW(plugin->createPlan(start, goal, {}), nav2_core::StartOccupied);
     map->setCost(x, y, 0);
     map->setCost(x - 1, y, 254);
-    for (int i = 0; i < 2; ++i) {
-      const auto fallback = plugin->createPlan(start, goal, {});
-      ASSERT_GT(fallback.poses.size(), 2u);
-      EXPECT_DOUBLE_EQ(fallback.poses.front().pose.position.x, start.pose.position.x);
-      EXPECT_DOUBLE_EQ(fallback.poses.back().pose.position.x, goal.pose.position.x);
+    const auto escaped = plugin->createPlan(start, goal, {});
+    ASSERT_GT(escaped.poses.size(), 2u);
+    EXPECT_EQ(escaped.poses.front().pose.position, start.pose.position);
+    EXPECT_EQ(escaped.poses.back().pose.position, goal.pose.position);
+    for (size_t i = 1; i < escaped.poses.size(); ++i) {
+      EXPECT_GT(escaped.poses[i].pose.position.x, escaped.poses[i - 1].pose.position.x);
+      EXPECT_EQ(escaped.poses[i].pose.orientation, start.pose.orientation);
     }
+    auto turning_goal = goal;
+    turning_goal.pose.position.y += 1.0;
+    const auto turning_escape = plugin->createPlan(start, turning_goal, {});
+    ASSERT_GT(turning_escape.poses.size(), 3u);
+    ASSERT_GT(turning_escape.poses[1].pose.position.x, start.pose.position.x);
+    EXPECT_EQ(turning_escape.poses[1].pose.orientation, start.pose.orientation);
+    const auto handoff = std::adjacent_find(turning_escape.poses.begin(),
+        turning_escape.poses.end(), [](const auto & a, const auto & b) {
+          return a.pose.position == b.pose.position;
+        });
+    ASSERT_NE(handoff, turning_escape.poses.end());
+    EXPECT_GT(handoff->pose.position.x, start.pose.position.x);
+    EXPECT_EQ(handoff->pose.orientation, start.pose.orientation);
+    EXPECT_NE(handoff->pose.orientation, (handoff + 1)->pose.orientation);
     map->setCost(x - 1, y, 0);
     EXPECT_THROW(plugin->createPlan(start, goal, [] {return true;}), nav2_core::PlannerCancelled);
     goal.header.frame_id = "odom";

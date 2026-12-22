@@ -28,13 +28,13 @@ Point center(const Costmap2D & map, unsigned int x, unsigned int y)
 class StartEscapeTest : public testing::Test
 {
 protected:
-  Result plan(Point goal)
+  Result plan(Point goal, double half_extent = 0.01)
   {
     std::vector<geometry_msgs::msg::Point> footprint(4);
-    footprint[0].x = footprint[1].x = 0.01;
-    footprint[2].x = footprint[3].x = -0.01;
-    footprint[0].y = footprint[3].y = 0.01;
-    footprint[1].y = footprint[2].y = -0.01;
+    footprint[0].x = footprint[1].x = half_extent;
+    footprint[2].x = footprint[3].x = -half_extent;
+    footprint[0].y = footprint[3].y = half_extent;
+    footprint[1].y = footprint[2].y = -half_extent;
     return planner.plan(map, footprint, start, 0.0, goal, 0.0, options);
   }
 
@@ -101,7 +101,7 @@ TEST_F(StartEscapeTest, RejectsOffCenterConnectorThatCrossesLethalCell)
   map.setCost(15, 16, LETHAL_OBSTACLE);
   map.setCost(15, 12, FREE_SPACE);
   const Point goal = center(map, 15, 12);
-  const auto result = plan(goal);
+  const auto result = plan(goal, 0.001);
   ASSERT_TRUE(result.escaped_start);
   EXPECT_DOUBLE_EQ(result.escaped_start->x, goal.x);
   EXPECT_DOUBLE_EQ(result.escaped_start->y, goal.y);

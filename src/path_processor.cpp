@@ -2,6 +2,7 @@
 #include "voronoi_global_planner/path_processor.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -255,14 +256,16 @@ bool PathProcessor::validSweptPose(Point p, double yaw) const
 
 bool PathProcessor::footprintOverlapsObstacle(Point p, double yaw) const
 {
-  bool footprint_overlap = false;
-  validPose(p, yaw, 0.0, {}, &footprint_overlap);
-  return footprint_overlap;
+  std::vector<size_t> overlaps;
+  validPose(p, yaw, 0.0, {}, &overlaps);
+  return !overlaps.empty();
 }
 
 bool PathProcessor::validPose(Point p, double yaw, double sweep_margin,
-  std::optional<size_t> start_cell, bool * footprint_overlap) const
+  std::optional<size_t> start_cell, std::vector<size_t> * overlaps,
+  const std::vector<size_t> * allowed_overlaps) const
 {
+  assert(!allowed_overlaps || std::is_sorted(allowed_overlaps->begin(), allowed_overlaps->end()));
   checkCancel();
   if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(yaw)) {return false;}
   unsigned int mx, my;
@@ -306,16 +309,36 @@ bool PathProcessor::validPose(Point p, double yaw, double sweep_margin,
           ox + (x + 0.5) * resolution, oy + (y + 0.5) * resolution,
           resolution * 0.5 + margin))
       {
-        if (footprint_overlap) {*footprint_overlap = true;}
+        const auto obstacle = map_.getIndex(x, y);
+        if (allowed_overlaps &&
+          std::binary_search(allowed_overlaps->begin(), allowed_overlaps->end(), obstacle))
+        {
+          continue;
+        }
+        if (overlaps) {overlaps->push_back(obstacle);}
         last_failure_ = "footprint overlaps blocked cell (" + std::to_string(x) + "," +
           std::to_string(y) + ") cost=" + std::to_string(map_.getCost(x, y)) +
           " at pose (" + std::to_string(p.x) + "," + std::to_string(p.y) +
           ") yaw=" + std::to_string(yaw);
-        return false;
+        if (!overlaps) {return false;}
       }
     }
   }
-  return true;
+  return !overlaps || overlaps->empty();
+}
+
+bool PathProcessor::validFootprintEscape(Point start, Point end, double yaw,
+  const std::vector<size_t> & initial_overlaps) const
+{
+  if (!validPose(end, yaw) || !segmentMetrics(start, end).valid) {return false;}
+  const double motion = distance(start, end);
+  const size_t samples = std::max<size_t>(1, std::ceil(motion / step_));
+  // The orientations of both the footprint and each cell are fixed during
+  // this straight translation. Their intersection times form an interval,
+  // so an initially intersecting cell cannot be reentered after it clears.
+  return validSweep(motion, samples, [&](double t, double margin) {
+      return validPose(interpolate(start, end, t), yaw, margin, {}, nullptr, &initial_overlaps);
+    });
 }
 
 bool PathProcessor::validRotation(Point p, double from, double to, bool refine,

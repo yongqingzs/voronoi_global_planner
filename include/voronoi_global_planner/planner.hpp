@@ -107,6 +107,9 @@ struct Result
   double field_ms{0.0}, guidance_ms{0.0}, grid_search_ms{0.0}, postprocess_ms{0.0};
   std::string fallback_reason;
   std::optional<Point> escaped_start;
+  // Number of poses translated at the input yaw before the ordinary route.
+  // The last of these poses is the cleared endpoint.
+  size_t footprint_escape_poses{0};
   std::optional<Point> escaped_goal;
 };
 
@@ -121,6 +124,18 @@ public:
   const VoronoiField & field() const {return field_;}
 
 private:
+  struct FootprintEscape
+  {
+    Point point;
+    size_t cell;
+  };
+  static std::optional<FootprintEscape> computeFootprintEscape(
+    const nav2_costmap_2d::Costmap2D & map,
+    const std::vector<geometry_msgs::msg::Point> & footprint,
+    Point start, double start_yaw, size_t start_cell, Point goal,
+    const StartEscapeOptions & options, const PathProcessingOptions & safety_options,
+    const Check & check);
+
   struct Entry
   {
     double f, g;

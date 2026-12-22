@@ -294,7 +294,8 @@ TEST(VoronoiPlanner, DiagonalGridConnectionFallsBackAfterFootprintValidationFail
   auto o = options();
   for (bool grid_first : {true, false}) {
     o.try_grid_path_first = grid_first;
-    const auto fallback = planner.plan(map, rectangle(), {0.25, 0.25}, 0, {0.35, 0.35}, 0, o);
+    const auto fallback = planner.plan(map, rectangle(0.02, 0.02),
+        {0.25, 0.25}, 0, {0.35, 0.35}, 0, o);
     expectRawFallback(fallback, {0.25, 0.25}, {0.35, 0.35});
     EXPECT_EQ(fallback.points.size(), 2u);
   }
@@ -327,11 +328,14 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
   unsigned int x, y;
   ASSERT_TRUE(map.worldToMap(overlap.x, overlap.y, x, y));
   ASSERT_LT(map.getCost(x, y), 253);
-  const auto expect_raw_fallback = [&](const Options & options) {
-      const auto fallback = planner.plan(map, footprint, overlap, yaw, goal, 0, options);
-      expectRawFallback(fallback, overlap, goal);
+  const auto expect_escape = [&](const Options & options) {
+      const auto escaped = planner.plan(map, footprint, overlap, yaw, goal, 0, options);
+      ASSERT_TRUE(escaped.escaped_start);
+      ASSERT_GT(escaped.footprint_escape_poses, 1u);
+      EXPECT_DOUBLE_EQ(escaped.points.front().y, overlap.y);
+      EXPECT_DOUBLE_EQ(escaped.points.back().y, goal.y);
     };
-  expect_raw_fallback(o);
+  expect_escape(o);
 
   for (unsigned char cost : {254, 255}) {
     map.setCost(x, y, cost);
@@ -339,7 +343,94 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
   }
   auto allow_unknown = o;
   allow_unknown.allow_unknown = true;
-  expect_raw_fallback(allow_unknown);
+  expect_escape(allow_unknown);
+}
+
+TEST(VoronoiPlanner, EscapesAngledStartFootprintAtActualYaw)
+{
+  Costmap2D map(120, 70, 0.05, 0, 0);
+  map.setCost(80, 30, nav2_costmap_2d::LETHAL_OBSTACLE);
+  map.setCost(81, 30, nav2_costmap_2d::LETHAL_OBSTACLE);
+  const Point start{4.05, 2.05};
+  const Point goal{1.25, 2.0};
+  constexpr double start_yaw = 2.05;
+  constexpr double goal_yaw = M_PI;
+  const auto footprint = rectangle(0.5, 0.25);
+  auto o = options();
+  voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
+  ASSERT_TRUE(safety.footprintOverlapsObstacle(start, start_yaw));
+  ASSERT_TRUE(safety.validPose(start, goal_yaw));
+  for (const bool grid_first : {true, false}) {
+    o.try_grid_path_first = grid_first;
+    Planner planner;
+    const auto result = planner.plan(map, footprint, start, start_yaw, goal, goal_yaw, o);
+    ASSERT_TRUE(result.escaped_start);
+    ASSERT_GT(result.footprint_escape_poses, 1u);
+    ASSERT_LT(result.footprint_escape_poses, result.points.size());
+    EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
+    EXPECT_DOUBLE_EQ(result.points.front().y, start.y);
+    EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+    EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+    EXPECT_DOUBLE_EQ(result.final_yaw, goal_yaw);
+    EXPECT_FALSE(result.used_fallback) << result.fallback_reason;
+    for (size_t i = 1; i < result.footprint_escape_poses; ++i) {
+      const auto p = result.points[i];
+      const double dx = p.x - start.x, dy = p.y - start.y;
+      EXPECT_NEAR(dx * std::sin(start_yaw) - dy * std::cos(start_yaw), 0.0, 1e-10);
+      EXPECT_LE(std::hypot(dx, dy), o.start_escape.max_radius);
+    }
+    const auto handoff = result.points.begin() + result.footprint_escape_poses - 1;
+    EXPECT_DOUBLE_EQ(handoff->x, result.escaped_start->x);
+    EXPECT_DOUBLE_EQ(handoff->y, result.escaped_start->y);
+    EXPECT_TRUE(safety.validPath({handoff, result.points.end()}, start_yaw, result.final_yaw))
+      << safety.lastFailure();
+  }
+}
+
+TEST(VoronoiPlanner, RejectsFootprintEscapeThatWouldHitNewCells)
+{
+  Costmap2D map(100, 80, 0.05, 0, 0);
+  const Point start{1.025, 1.025};
+  const Point goal{3.025, start.y};
+  const auto footprint = rectangle(0.3, 0.1);
+  auto o = options();
+  map.setCost(20, 18, 254);
+  map.setCost(13, 18, 254);
+  map.setCost(27, 18, 254);
+  Planner planner;
+  const auto expect_blocked = [&]() {
+      try {
+        planner.plan(map, footprint, start, 0, goal, 0, o);
+        FAIL() << "Expected an occupied start footprint";
+      } catch (const nav2_core::StartOccupied & e) {
+        EXPECT_NE(std::string(e.what()).find("Start footprint blocked"), std::string::npos);
+      }
+    };
+  expect_blocked();
+  EXPECT_EQ(planner.field().revision(), 0u);
+  map.setCost(13, 18, 0);
+  map.setCost(27, 18, 0);
+  o.start_escape.max_radius = 0.2;
+  expect_blocked();
+  o.start_escape.enabled = false;
+  expect_blocked();
+  o.start_escape.enabled = true;
+  o.start_escape.max_radius = 0.4;
+  map.setCost(20, 18, 255);
+  expect_blocked();
+}
+
+TEST(VoronoiPlanner, RejectsContinuationIntoLethalCellsClearedByEscape)
+{
+  Costmap2D map(80, 60, 0.05, 0, 0);
+  map.setCost(20, 18, 254);
+  const Point start{1.025, 1.025};
+  const auto footprint = rectangle(0.3, 0.1);
+  const auto o = options();
+  Planner planner;
+  ASSERT_TRUE(planner.plan(map, footprint, start, 0, {3.025, start.y}, 0, o).escaped_start);
+  EXPECT_THROW(planner.plan(map, footprint, start, 0, start, 0, o),
+    nav2_core::NoValidPathCouldBeFound);
 }
 
 TEST(VoronoiPlanner, SoftBlockedStartCanConnectToTraversableGrid)
