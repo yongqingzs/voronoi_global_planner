@@ -63,6 +63,14 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
       -1.0)).successful);
     EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.allow_unknown",
       true)).successful);
+    const std::string heading_weight = "GridBased.start_heading_weight";
+    const std::string heading_radius = "GridBased.start_heading_radius";
+    EXPECT_DOUBLE_EQ(node->get_parameter(heading_weight).as_double(), 2.5);
+    EXPECT_DOUBLE_EQ(node->get_parameter(heading_radius).as_double(), 0.6);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter(heading_weight, -1.0)).successful);
+    EXPECT_TRUE(node->set_parameter(rclcpp::Parameter(heading_weight, 0.0)).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter(heading_radius, 0.0)).successful);
+    EXPECT_TRUE(node->set_parameter(rclcpp::Parameter(heading_weight, 2.5)).successful);
     EXPECT_TRUE(node->get_parameter("GridBased.start_escape.enabled").as_bool());
     EXPECT_FALSE(node->get_parameter("GridBased.strict_footprint_validation").as_bool());
     EXPECT_DOUBLE_EQ(node->get_parameter("GridBased.start_escape.max_radius").as_double(), 0.4);

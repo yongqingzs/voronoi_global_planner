@@ -41,6 +41,11 @@ constexpr std::array<int, 8> kDx{{1, 1, 0, -1, -1, -1, 0, 1}};
 constexpr std::array<int, 8> kDy{{0, 1, 1, 1, 0, -1, -1, -1}};
 double distance(Point a, Point b) {return std::hypot(a.x - b.x, a.y - b.y);}
 double heading(Point a, Point b) {return std::atan2(b.y - a.y, b.x - a.x);}
+double octileDistance(int dx, int dy, double cardinal_step, double diagonal_step)
+{
+  const int diagonals = std::min(dx, dy);
+  return (std::max(dx, dy) - diagonals) * cardinal_step + diagonals * diagonal_step;
+}
 using Clock = std::chrono::steady_clock;
 double elapsedMs(Clock::time_point start)
 {
@@ -67,6 +72,35 @@ struct GridCostReset
     }
     touched_cells.clear();
   }
+};
+
+struct StartHeadingCost
+{
+  StartHeadingCost(
+    const Options & options, const nav2_costmap_2d::Costmap2D & map, Point start, double start_yaw)
+  : weight(options.start_heading_radius > 0.0 ? options.start_heading_weight : 0.0),
+    radius_squared(options.start_heading_radius * options.start_heading_radius),
+    resolution(map.getResolution()),
+    start_offset{start.x - map.getOriginX(), start.y - map.getOriginY()}
+  {
+    if (weight == 0.0) {return;}
+    for (size_t dir = 0; dir < direction_penalty.size(); ++dir) {
+      const double delta = std::remainder(dir * kPi / 4.0 - start_yaw, 2.0 * kPi);
+      direction_penalty[dir] = 0.5 * (1.0 - std::cos(delta));
+    }
+  }
+
+  bool applies(int x, int y) const
+  {
+    if (weight == 0.0) {return false;}
+    const double dx = (x + 0.5) * resolution - start_offset.x;
+    const double dy = (y + 0.5) * resolution - start_offset.y;
+    return dx * dx + dy * dy <= radius_squared;
+  }
+
+  double weight, radius_squared, resolution;
+  Point start_offset;
+  std::array<double, 8> direction_penalty{};
 };
 
 void prependStartEscape(
@@ -141,7 +175,7 @@ void Options::validate() const
     throw std::invalid_argument("goal_escape.max_radius must be finite and non-negative");
   }
   const std::vector<double> nonnegative{tolerance, cost_travel_multiplier, voronoi_weight,
-    clearance_weight, turn_penalty};
+    clearance_weight, turn_penalty, start_heading_weight, start_heading_radius};
   for (double v : nonnegative) {
     if (!std::isfinite(v) || v < 0.0) {
       throw std::invalid_argument("Invalid Voronoi weight/tolerance");
@@ -489,19 +523,19 @@ Result Planner::plan(
   const double cardinal_step = map.getResolution();
   const double diagonal_step = cardinal_step * std::sqrt(2.0);
   const auto estimate = [&](int x, int y) {
-      const int dx = std::abs(x - static_cast<int>(gx));
-      const int dy = std::abs(y - static_cast<int>(gy));
-      return (std::max(dx, dy) - std::min(dx, dy)) * cardinal_step +
-             std::min(dx, dy) * diagonal_step;
+      return octileDistance(std::abs(x - static_cast<int>(gx)), std::abs(y - static_cast<int>(gy)),
+               cardinal_step, diagonal_step);
     };
 
   // Both search modes use the same center-cell connectivity as Smac2D.
   // Tracking arrival directions adds a soft turn cost to the same graph.
   const bool track_heading = !o.try_grid_path_first && o.turn_penalty > 0.0;
+  const StartHeadingCost start_heading(o, map, start, start_yaw);
+  const double search_weight = total_weight + start_heading.weight;
   // Sparse double records also handle scales outside the dense float range.
   bool sparse_records = track_heading ||
     cardinal_step<std::numeric_limits<float>::min() ||
-      diagonal_step * (1.0 + total_weight) * o.max_iterations>
+      diagonal_step * (1.0 + search_weight) * o.max_iterations>
     std::numeric_limits<float>::max() / 2.0;
   const size_t stride = track_heading ? kDx.size() : 1;
   const size_t root = start_cell * stride;
@@ -598,6 +632,7 @@ Result Planner::plan(
         }
 
         const int x = cell % w, y = cell / w;
+        const bool bias_departure = start_heading.applies(x, y);
         const double incoming = !track_heading ? 0.0 :
           (current.state == root ? start_yaw : (current.state % stride) * kPi / 4.0);
         const double current_penalty = search_penalty(cell);
@@ -611,7 +646,7 @@ Result Planner::plan(
           const size_t state = next * stride + (track_heading ? dir : 0);
           const double step = kDx[dir] && kDy[dir] ? diagonal_step : cardinal_step;
           const double recorded = recorded_cost(state);
-          // The next-cell and turn penalties can only increase the candidate cost.
+          // The next-cell and heading penalties can only increase the candidate cost.
           const double min_candidate = current.g +
             step * (1.0 + current_penalty * 0.5 * penalty_scale);
           const double min_stored =
@@ -620,6 +655,9 @@ Result Planner::plan(
           const double next_penalty = search_penalty(next);
           const double average_penalty = (current_penalty + next_penalty) * 0.5;
           double candidate = current.g + step * (1.0 + average_penalty * penalty_scale);
+          if (bias_departure) {
+            candidate += step * (start_heading.weight * start_heading.direction_penalty[dir]);
+          }
           if (track_heading) {
             const double turn = std::remainder(dir * kPi / 4.0 - incoming, 2.0 * kPi);
             candidate += o.turn_penalty * std::abs(turn);
@@ -642,7 +680,7 @@ Result Planner::plan(
     open.clear();
     // Keep the combined iteration count and the original planning deadline.
     sparse_records = sparse_records ||
-      diagonal_step * (1.0 + total_weight + inscribed_penalty) * o.max_iterations >
+      diagonal_step * (1.0 + search_weight + inscribed_penalty) * o.max_iterations >
       std::numeric_limits<float>::max() / 2.0;
     search(std::true_type{});
     if (terminal != missing || best != missing) {

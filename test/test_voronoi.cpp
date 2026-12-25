@@ -16,6 +16,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 #include "gtest/gtest.h"
 #include "nav2_core/planner_exceptions.hpp"
@@ -69,6 +70,30 @@ void expectRawFallback(const voronoi_global_planner::Result & result, Point star
   EXPECT_DOUBLE_EQ(result.points.front().y, start.y);
   EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
   EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+}
+
+Costmap2D departureLoop()
+{
+  Costmap2D map(61, 41, 0.1, 0, 0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  for (unsigned y = 8; y <= 32; ++y) {
+    for (unsigned x = 8; x <= 52; ++x) {
+      if (y <= 12 || y >= 28 || x <= 12 || x >= 48) {
+        map.setCost(x, y, nav2_costmap_2d::FREE_SPACE);
+      }
+    }
+  }
+  return map;
+}
+
+void expectDeparture(
+  const voronoi_global_planner::Result & result, Point start, double direction)
+{
+  for (const auto & point : result.points) {
+    const double progress = direction * (point.x - start.x);
+    ASSERT_GE(progress, -1e-8);
+    if (progress >= 0.5) {return;}
+  }
+  ADD_FAILURE() << "Path did not depart along the expected branch";
 }
 }  // namespace
 
@@ -175,6 +200,75 @@ TEST(VoronoiPlanner, DetoursAroundThinWallAndRespondsToObstacleChanges)
                                                               }
   EXPECT_THROW(planner.plan(map, rectangle(), {1.05, 2.05}, 0, {5.55, 2.05}, 0, o),
     nav2_core::NoValidPathCouldBeFound);
+}
+
+TEST(VoronoiPlanner, StartHeadingSelectsForwardBranchThroughoutDeparture)
+{
+  const auto map = departureLoop();
+  const Point start{2.75, 1.05}, goal{3.05, 3.05};
+  const auto footprint = rectangle(0.02, 0.02);
+  Planner planner;
+  for (bool grid_first : {true, false}) {
+    auto o = options();
+    o.try_grid_path_first = grid_first;
+    const auto east = planner.plan(map, footprint, start, 0, goal, 0, o);
+    const auto west = planner.plan(map, footprint, start, std::acos(-1.0), goal, 0, o);
+    // The west branch is shorter, so a bias on only the first edge is insufficient.
+    expectDeparture(east, start, 1.0);
+    expectDeparture(west, start, -1.0);
+  }
+}
+
+TEST(VoronoiPlanner, StartHeadingAllowsReverseOutOfDeadEnd)
+{
+  auto map = departureLoop();
+  for (unsigned y = 8; y <= 12; ++y) {
+    map.setCost(30, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  const Point start{2.85, 1.05}, goal{3.05, 3.05};
+  const auto footprint = rectangle(0.02, 0.02);
+  Planner planner;
+  for (bool grid_first : {true, false}) {
+    auto o = options();
+    o.try_grid_path_first = grid_first;
+    const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+    expectDeparture(result, start, -1.0);
+    EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+    EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+  }
+}
+
+TEST(VoronoiPlanner, ZeroStartHeadingWeightOrRadiusDisablesBias)
+{
+  const auto map = departureLoop();
+  const Point start{2.75, 1.05}, goal{3.05, 3.05};
+  const auto footprint = rectangle(0.02, 0.02);
+  Planner planner;
+  for (bool grid_first : {true, false}) {
+    auto o = options();
+    o.try_grid_path_first = grid_first;
+    o.start_heading_weight = 0.0;
+    expectDeparture(planner.plan(map, footprint, start, 0, goal, 0, o), start, -1.0);
+    o.start_heading_weight = Options{}.start_heading_weight;
+    o.start_heading_radius = 0.0;
+    const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+    expectDeparture(result, start, -1.0);
+    EXPECT_FALSE(result.guidance_rebuilt);
+  }
+}
+
+TEST(VoronoiPlanner, StartHeadingOptionsMustBeFiniteAndNonnegative)
+{
+  for (double invalid : {-1.0, std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::quiet_NaN()})
+  {
+    auto o = options();
+    o.start_heading_weight = invalid;
+    EXPECT_THROW(o.validate(), std::invalid_argument);
+    o = options();
+    o.start_heading_radius = invalid;
+    EXPECT_THROW(o.validate(), std::invalid_argument);
+  }
 }
 
 TEST(VoronoiPlanner, VoronoiPreferenceSurvivesStraighteningWithoutInflation)

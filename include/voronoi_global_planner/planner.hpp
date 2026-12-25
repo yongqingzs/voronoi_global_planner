@@ -101,10 +101,12 @@ struct Options
   int max_on_approach_iterations{1000};
   double cost_travel_multiplier{2.0};
   double voronoi_weight{4.0};
-  double clearance_weight{2.0};
+  double clearance_weight{0.5};
   double preferred_clearance{0.8};
   double influence_distance{2.0};
   double turn_penalty{0.05};
+  double start_heading_weight{2.5};
+  double start_heading_radius{0.6};
   StartEscapeOptions start_escape;
   GoalEscapeOptions goal_escape;
   PathProcessingOptions straightening;

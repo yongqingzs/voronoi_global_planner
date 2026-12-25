@@ -63,6 +63,8 @@ void applyTuning(
       options.voronoi_weight = parameter.as_double();
     } else if (suffix == "clearance_weight") {
       options.clearance_weight = parameter.as_double();
+    } else if (suffix == "start_heading_weight") {
+      options.start_heading_weight = parameter.as_double();
     } else if (suffix == "straightening.min_clearance") {
       options.straightening.min_clearance = parameter.as_double();
     }
@@ -108,6 +110,8 @@ void VoronoiPlanner::configure(
   get("preferred_clearance", options.preferred_clearance);
   get("influence_distance", options.influence_distance);
   get("turn_penalty", options.turn_penalty);
+  get("start_heading_weight", options.start_heading_weight, false);
+  get("start_heading_radius", options.start_heading_radius);
   get("start_escape.enabled", options.start_escape.enabled);
   get("start_escape.max_radius", options.start_escape.max_radius);
   get("goal_escape.enabled", options.goal_escape.enabled);
