@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -50,7 +63,9 @@ TEST(PathProcessor, OpenSpaceBecomesOneStraightSegment)
   EXPECT_NEAR(length(result.points), 3.0, 1e-9);
   EXPECT_DOUBLE_EQ(result.points.front().x, 1.0);
   EXPECT_DOUBLE_EQ(result.points.back().x, 4.0);
-  for (const auto & p : result.points) {EXPECT_NEAR(p.y, 1.0, 1e-9);}
+  for (const auto & p : result.points) {
+    EXPECT_NEAR(p.y, 1.0, 1e-9);
+                                                                    }
   for (size_t i = 1; i < result.points.size(); ++i) {
     EXPECT_LE(std::hypot(result.points[i].x - result.points[i - 1].x,
       result.points[i].y - result.points[i - 1].y), 0.05 + 1e-9);
@@ -81,7 +96,9 @@ TEST(PathProcessor, ThinObstacleCannotBeSkippedByLargeRequestedStep)
 TEST(PathProcessor, SafeDetourIsPreserved)
 {
   Costmap2D map(200, 200, 0.05, 0, 0);
-  for (unsigned int y = 20; y < 65; ++y) {map.setCost(60, y, 254);}
+  for (unsigned int y = 20; y < 65; ++y) {
+    map.setCost(60, y, 254);
+                                                                  }
   PathProcessor processor(map, rectangle(), PathProcessingOptions{});
   const auto result = processor.process({{1, 2}, {1, 4}, {5, 4}, {5, 2}}, 0, 0);
   EXPECT_GT(result.straight_waypoints, 2u);
@@ -93,7 +110,9 @@ TEST(PathProcessor, ShortcutDoesNotCutThroughHighCostRegion)
 {
   Costmap2D map(200, 200, 0.05, 0, 0);
   for (unsigned int x = 45; x < 75; ++x) {
-    for (unsigned int y = 30; y < 60; ++y) {map.setCost(x, y, 220);}
+    for (unsigned int y = 30; y < 60; ++y) {
+      map.setCost(x, y, 220);
+    }
   }
   PathProcessor processor(map, rectangle(), PathProcessingOptions{});
   const auto result = processor.process({{1, 2}, {1, 4}, {5, 4}, {5, 2}}, 0, 0);
@@ -181,7 +200,9 @@ TEST(PathProcessor, ExtraClearanceIsOptIn)
 TEST(PathProcessor, RefinesNearWallSweepWithoutAllowingRotationIntoWall)
 {
   Costmap2D map(60, 40, 0.1, 0, 0);
-  for (unsigned int x = 0; x < 60; ++x) {map.setCost(x, 20, 254);}
+  for (unsigned int x = 0; x < 60; ++x) {
+    map.setCost(x, 20, 254);
+                                                                 }
   PathProcessor processor(map, rectangle(), PathProcessingOptions{});
   const Point start{1.05, 1.895};
   ASSERT_TRUE(processor.validPose(start, 0));
@@ -276,7 +297,7 @@ TEST(PathProcessor, ShortcutCannotMissABriefHighCostCellCrossing)
 TEST(PathProcessor, GridEdgeAndCornerCostsSurviveResampling)
 {
   for (const auto & raw : std::vector<std::vector<Point>>{
-      {{0.85, 1.1}, {1.35, 1.1}}, {{0.85, 0.85}, {1.35, 1.35}}})
+    {{0.85, 1.1}, {1.35, 1.1}}, {{0.85, 0.85}, {1.35, 1.35}}})
   {
     Costmap2D map(40, 40, 0.1, 0, 0);
     map.setCost(10, 11, 86);

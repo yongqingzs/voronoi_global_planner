@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #ifndef VORONOI_GLOBAL_PLANNER__PATH_PROCESSOR_HPP_
 #define VORONOI_GLOBAL_PLANNER__PATH_PROCESSOR_HPP_
 
@@ -47,17 +60,24 @@ struct PathProcessingResult
 class PathProcessor
 {
 public:
-  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  using CellCost = unsigned char;
+  using CenterCost = std::function<CellCost(size_t)>;
+
+  PathProcessor(
+    const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
     std::function<bool()> cancel_checker = {});
   // center_costs, when supplied, uses the snapshot's cell order and must outlive this processor.
-  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  PathProcessor(
+    const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
     std::function<bool()> cancel_checker, const std::vector<unsigned char> & center_costs);
-  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  PathProcessor(
+    const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
-    std::function<bool()> cancel_checker, std::function<unsigned char(size_t)> center_cost);
-  PathProcessingResult process(const std::vector<Point> & input, double start_yaw,
+    std::function<bool()> cancel_checker, CenterCost center_cost);
+  PathProcessingResult process(
+    const std::vector<Point> & input, double start_yaw,
     double final_yaw, bool escape_start_cell = false);
   bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw) const;
   bool validCenterPath(const std::vector<Point> & path) const;
@@ -78,15 +98,16 @@ private:
     unsigned char cost{0};
   };
   using GuidanceCache = std::array<GuidanceEntry, 512>;
-  PathProcessor(const nav2_costmap_2d::Costmap2D & map,
+  PathProcessor(
+    const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint, const PathProcessingOptions & options,
-    std::function<bool()> cancel_checker, std::function<unsigned char(size_t)> center_cost,
+    std::function<bool()> cancel_checker, CenterCost center_cost,
     GuidanceCache & guidance_cache);
 
   struct Metrics {double cost{0.0}; int peak{0}; bool valid{true};};
   const nav2_costmap_2d::Costmap2D & map_;
   const unsigned char * center_costs_{nullptr};
-  std::function<unsigned char(size_t)> center_cost_;
+  CenterCost center_cost_;
   GuidanceCache * guidance_cache_{nullptr};
   PathProcessingOptions options_;
   std::vector<Point> footprint_;
@@ -99,27 +120,34 @@ private:
   void checkDeadline() const;
   unsigned char costAt(size_t cell) const;
   bool blocked(unsigned char cost) const;
-  bool validPose(Point p, double yaw, double sweep_margin,
+  bool validPose(
+    Point p, double yaw, double sweep_margin,
     std::optional<size_t> start_cell = {}, std::vector<size_t> * overlaps = nullptr,
     const std::vector<size_t> * allowed_overlaps = nullptr) const;
-  bool validFootprintEscape(Point start, Point end, double yaw,
+  bool validFootprintEscape(
+    Point start, Point end, double yaw,
     const std::vector<size_t> & initial_overlaps) const;
-  bool validRotation(Point p, double from, double to, bool refine = false,
+  bool validRotation(
+    Point p, double from, double to, bool refine = false,
     std::optional<size_t> start_cell = {}) const;
-  bool validSegment(Point a, Point b, bool refine = false,
+  bool validSegment(
+    Point a, Point b, bool refine = false,
     std::optional<size_t> start_cell = {}, bool check_center_cells = false) const;
-  bool validPath(const std::vector<Point> & path, double start_yaw, double final_yaw,
+  bool validPath(
+    const std::vector<Point> & path, double start_yaw, double final_yaw,
     std::optional<size_t> start_cell) const;
   std::optional<size_t> cellAt(Point p) const;
   bool touchesCell(Point p, size_t cell) const;
-  bool validCenterCost(unsigned char cost, size_t cell,
+  bool validCenterCost(
+    unsigned char cost, size_t cell,
     std::optional<size_t> start_cell) const;
   Metrics metrics(const std::vector<Point> & path, std::optional<size_t> start_cell = {}) const;
   Metrics segmentMetrics(Point a, Point b, std::optional<size_t> start_cell = {}) const;
   bool acceptable(const Metrics & candidate, const Metrics & baseline) const;
-  std::vector<Point> simplify(const std::vector<Point> & path, double start_yaw,
+  std::vector<Point> simplify(
+    const std::vector<Point> & path, double start_yaw,
     double final_yaw, std::optional<size_t> start_cell) const;
   std::vector<Point> roundCorners(const std::vector<Point> & path, size_t & rounded) const;
 };
 }  // namespace voronoi_global_planner
-#endif
+#endif  // VORONOI_GLOBAL_PLANNER__PATH_PROCESSOR_HPP_

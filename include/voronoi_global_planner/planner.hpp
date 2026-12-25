@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #ifndef VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 #define VORONOI_GLOBAL_PLANNER__PLANNER_HPP_
 
@@ -23,7 +36,8 @@ using Check = std::function<void()>;
 class VoronoiField
 {
 public:
-  bool update(const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
+  bool update(
+    const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
     const Check & check = {});
   double obstacleDistance(size_t cell) const {return obstacle_distance_.at(cell) * resolution_;}
   double skeletonDistance(size_t cell) const {return skeleton_distance_.at(cell) * resolution_;}
@@ -78,6 +92,7 @@ struct Options
   }
   bool allow_unknown{false};
   bool allow_inscribed_fallback{true};
+  bool strict_footprint_validation{false};
   bool use_final_approach_orientation{false};
   bool try_grid_path_first{true};
   double tolerance{0.0};
@@ -117,7 +132,8 @@ struct Result
 class Planner
 {
 public:
-  Result plan(const nav2_costmap_2d::Costmap2D & map,
+  Result plan(
+    const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint,
     Point start, double start_yaw, Point goal, double goal_yaw,
     const Options & options, std::function<bool()> cancel_checker = {});
@@ -133,8 +149,8 @@ private:
     const nav2_costmap_2d::Costmap2D & map,
     const std::vector<geometry_msgs::msg::Point> & footprint,
     Point start, double start_yaw, size_t start_cell, Point goal,
-    const StartEscapeOptions & options, const PathProcessingOptions & safety_options,
-    const Check & check);
+    const Options & options, const PathProcessingOptions & safety_options,
+    const Check & check, std::string & failure);
 
   struct Entry
   {
@@ -166,4 +182,4 @@ private:
   Workspace workspace_;
 };
 }  // namespace voronoi_global_planner
-#endif
+#endif  // VORONOI_GLOBAL_PLANNER__PLANNER_HPP_

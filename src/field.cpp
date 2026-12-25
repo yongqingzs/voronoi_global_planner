@@ -1,5 +1,16 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
-#include "voronoi_global_planner/planner.hpp"
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +19,7 @@
 #include <stdexcept>
 #include <utility>
 #include "nav2_costmap_2d/cost_values.hpp"
+#include "voronoi_global_planner/planner.hpp"
 
 namespace voronoi_global_planner
 {
@@ -18,7 +30,9 @@ constexpr double kInfinity = std::numeric_limits<double>::infinity();
 constexpr double kNoSite = -1.0;
 
 // Lower envelope of one-dimensional parabolas. Empty scanlines are allowed.
-void transformLine(const std::vector<double> & input, std::vector<int> & nearest, std::vector<int> & sites, std::vector<double> & limits, int n)
+void transformLine(
+  const std::vector<double> & input, std::vector<int> & nearest,
+  std::vector<int> & sites, std::vector<double> & limits, int n)
 {
   int last = -1;
   for (int q = 0; q < n; ++q) {
@@ -26,7 +40,8 @@ void transformLine(const std::vector<double> & input, std::vector<int> & nearest
     double intersection = -kInfinity;
     while (last >= 0) {
       const int p = sites[last];
-      intersection = ((input[q] + double(q) * q) - (input[p] + double(p) * p)) /
+      intersection = ((input[q] + static_cast<double>(q) * q) -
+        (input[p] + static_cast<double>(p) * p)) /
         (2.0 * (q - p));
       if (intersection > limits[last]) {break;}
       --last;
@@ -47,7 +62,8 @@ void transformLine(const std::vector<double> & input, std::vector<int> & nearest
   }
 }
 
-std::vector<int> nearestSites(const std::vector<unsigned char> & seeds, int w, int h,
+std::vector<int> nearestSites(
+  const std::vector<unsigned char> & seeds, int w, int h,
   const Check & check)
 {
   std::vector<int> labels(size_t(w) * h);
@@ -91,7 +107,7 @@ std::vector<int> nearestSites(const std::vector<unsigned char> & seeds, int w, i
       if (check) {check();}
       auto * column = columns.data() + size_t(x) * h;
       for (int y = 0; y < h; ++y) {
-        const double delta = double(first + x) - column[y];
+        const double delta = static_cast<double>(first + x) - column[y];
         input[y] = column[y] < 0 ? kNoSite : delta * delta;
       }
       transformLine(input, nearest, sites, limits, h);
@@ -146,7 +162,8 @@ void VoronoiField::validateGeometry(const nav2_costmap_2d::Costmap2D & map)
   }
 }
 
-bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
+bool VoronoiField::update(
+  const nav2_costmap_2d::Costmap2D & map, bool allow_unknown,
   const Check & check)
 {
   validateGeometry(map);
@@ -159,14 +176,13 @@ bool VoronoiField::update(const nav2_costmap_2d::Costmap2D & map, bool allow_unk
       return cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
              (cost == nav2_costmap_2d::NO_INFORMATION && !allow_unknown);
     };
-  if (matchesGeometry(map))
-  {
+  if (matchesGeometry(map)) {
     int y = 0;
     for (; y < h; ++y) {
       if (check) {check();}
       const size_t offset = size_t(y) * w;
       if (!std::equal(costs + offset, costs + offset + w, occupied_.data() + offset,
-          [&](unsigned char cost, unsigned char occupied) {return occupied_at(cost) == occupied;}))
+        [&](unsigned char cost, unsigned char occupied) {return occupied_at(cost) == occupied;}))
       {
         break;
       }

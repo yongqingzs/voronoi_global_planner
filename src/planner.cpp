@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "voronoi_global_planner/planner.hpp"
 
 #include <algorithm>
@@ -56,7 +69,48 @@ struct GridCostReset
   }
 };
 
-std::vector<Point> tryDirectContinuation(const PathProcessor & safety,
+void prependStartEscape(
+  Result & result, Point original_start, const std::optional<StartEscapeResult> & escape,
+  bool footprint_escape, double output_spacing, const std::function<Point(size_t)> & center,
+  const Check & check)
+{
+  if (!escape && !footprint_escape) {return;}
+  std::vector<Point> points;
+  Point previous = original_start;
+  // Sample each leg separately to retain every bend in the connector.
+  const auto append_leg = [&](Point end) {
+      const double length = distance(previous, end);
+      const double segments = std::max(1.0, std::ceil(length / output_spacing));
+      if (segments >=
+        static_cast<double>(points.max_size() - result.points.size() - points.size()))
+      {
+        throw nav2_core::PlannerException("Start escape connector exceeds maximum path size");
+      }
+      const auto steps = static_cast<size_t>(segments);
+      for (size_t i = 0; i < steps; ++i) {
+        check();
+        const double t = static_cast<double>(i) / steps;
+        points.push_back({
+            previous.x + t * (end.x - previous.x),
+            previous.y + t * (end.y - previous.y)});
+      }
+      previous = end;
+    };
+  if (footprint_escape || escape->path_cells.empty()) {
+    append_leg(*result.escaped_start);
+  } else {
+    for (const auto cell : escape->path_cells) {
+      const auto end = center(cell);
+      if (end.x != previous.x || end.y != previous.y) {append_leg(end);}
+    }
+  }
+  if (footprint_escape) {result.footprint_escape_poses = points.size() + 1;}
+  points.insert(points.end(), result.points.begin(), result.points.end());
+  result.points = std::move(points);
+}
+
+std::vector<Point> tryDirectContinuation(
+  const PathProcessor & safety,
   const std::vector<Point> & route, double start_yaw, double max_shortcut_length,
   const std::function<double(const std::vector<Point> &)> & final_yaw)
 {
@@ -89,10 +143,14 @@ void Options::validate() const
   const std::vector<double> nonnegative{tolerance, cost_travel_multiplier, voronoi_weight,
     clearance_weight, turn_penalty};
   for (double v : nonnegative) {
-    if (!std::isfinite(v) || v < 0.0) {throw std::invalid_argument("Invalid Voronoi weight/tolerance");}
+    if (!std::isfinite(v) || v < 0.0) {
+      throw std::invalid_argument("Invalid Voronoi weight/tolerance");
+    }
   }
   for (double v : {max_planning_time, preferred_clearance, influence_distance}) {
-    if (!std::isfinite(v) || v <= 0.0) {throw std::invalid_argument("Invalid Voronoi time/distance");}
+    if (!std::isfinite(v) || v <= 0.0) {
+      throw std::invalid_argument("Invalid Voronoi time/distance");
+    }
   }
   if (max_iterations <= 0 || max_on_approach_iterations < 0 ||
     !std::isfinite(cost_travel_multiplier + voronoi_weight + clearance_weight))
@@ -105,8 +163,8 @@ std::optional<Planner::FootprintEscape> Planner::computeFootprintEscape(
   const nav2_costmap_2d::Costmap2D & map,
   const std::vector<geometry_msgs::msg::Point> & footprint,
   Point start, double start_yaw, size_t start_cell, Point goal,
-  const StartEscapeOptions & options, const PathProcessingOptions & safety_options,
-  const Check & check)
+  const Options & options, const PathProcessingOptions & safety_options,
+  const Check & check, std::string & failure)
 {
   const auto guarded_cancel = [&]() {check(); return false;};
   // Identify the cells touched by the footprint at the input pose.
@@ -117,14 +175,19 @@ std::optional<Planner::FootprintEscape> Planner::computeFootprintEscape(
   footprint_check.validPose(start, start_yaw, 0.0, start_cell, &initial_overlaps);
   if (initial_overlaps.empty()) {return std::nullopt;}
 
-  if (!options.enabled || options.max_radius == 0.0) {
-    throw nav2_core::StartOccupied("Start footprint blocked (start escape disabled)");
+  const auto blocked = [&](const char * reason) -> std::optional<FootprintEscape> {
+      if (options.strict_footprint_validation) {throw nav2_core::StartOccupied(reason);}
+      failure = reason;
+      return std::nullopt;
+    };
+  if (!options.start_escape.enabled || options.start_escape.max_radius == 0.0) {
+    return blocked("Start footprint blocked (start escape disabled)");
   }
   if (std::any_of(initial_overlaps.begin(), initial_overlaps.end(), [&](size_t cell) {
       return map.getCost(cell) != nav2_costmap_2d::LETHAL_OBSTACLE;
     }))
   {
-    throw nav2_core::StartOccupied("Start footprint blocked by unknown space");
+    return blocked("Start footprint blocked by unknown space");
   }
   std::sort(initial_overlaps.begin(), initial_overlaps.end());
 
@@ -136,18 +199,25 @@ std::optional<Planner::FootprintEscape> Planner::computeFootprintEscape(
   PathProcessor departure(map, footprint, departure_options, guarded_cancel);
   const Point forward{std::cos(start_yaw), std::sin(start_yaw)};
   const double preference = (goal.x - start.x) * forward.x + (goal.y - start.y) * forward.y;
-  const double direction = preference < 0.0 ? -1.0 : 1.0;
+  const Point preferred = preference < 0.0 ? Point{-forward.x, -forward.y} : forward;
+  const Point normal{-preferred.y, preferred.x};
+  constexpr double diagonal = 0.7071067811865475244;
+  const std::array<Point, 8> directions{{
+    preferred, {-preferred.x, -preferred.y}, normal, {-normal.x, -normal.y},
+    {diagonal * (preferred.x + normal.x), diagonal * (preferred.y + normal.y)},
+    {diagonal * (preferred.x - normal.x), diagonal * (preferred.y - normal.y)},
+    {diagonal * (-preferred.x + normal.x), diagonal * (-preferred.y + normal.y)},
+    {diagonal * (-preferred.x - normal.x), diagonal * (-preferred.y - normal.y)}}};
   const double step = departure.step_;
   const double resolution = map.getResolution();
-  const double limit = std::min(options.max_radius,
+  const double limit = std::min(options.start_escape.max_radius,
     std::hypot(map.getSizeInCellsX() * resolution, map.getSizeInCellsY() * resolution));
   std::optional<Point> cleared;
   bool clear_turn = false;
   for (double length = std::min(step, limit); ; length = std::min(length + step, limit)) {
     check();
-    for (const double sign : {direction, -direction}) {
-      const Point candidate{
-        start.x + sign * length * forward.x, start.y + sign * length * forward.y};
+    for (const auto direction : directions) {
+      const Point candidate{start.x + length * direction.x, start.y + length * direction.y};
       if (!safety.validPose(candidate, start_yaw) ||
         !departure.validFootprintEscape(start, candidate, start_yaw, initial_overlaps))
       {
@@ -165,12 +235,13 @@ std::optional<Planner::FootprintEscape> Planner::computeFootprintEscape(
     if (clear_turn || length == limit) {break;}
   }
   if (!cleared) {
-    throw nav2_core::StartOccupied("Start footprint blocked (no escape within radius)");
+    return blocked("Start footprint blocked (no escape within radius)");
   }
   return FootprintEscape{*cleared, *safety.cellAt(*cleared)};
 }
 
-Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
+Result Planner::plan(
+  const nav2_costmap_2d::Costmap2D & map,
   const std::vector<geometry_msgs::msg::Point> & footprint,
   Point start, double start_yaw, Point goal, double goal_yaw,
   const Options & o, std::function<bool()> cancel_checker)
@@ -223,8 +294,10 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   auto safety_options = o.straightening;
   safety_options.allow_unknown = o.allow_unknown;
   safety_options.cost_travel_multiplier = o.cost_travel_multiplier;
+  std::string footprint_escape_failure;
   const auto footprint_escape = computeFootprintEscape(
-    map, footprint, start, start_yaw, start_cell, goal, o.start_escape, safety_options, check);
+    map, footprint, start, start_yaw, start_cell, goal, o, safety_options, check,
+    footprint_escape_failure);
   std::optional<StartEscapeResult> escape;
   if (footprint_escape) {
     start = footprint_escape->point;
@@ -239,39 +312,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     result.escaped_start = start;
   }
   const auto prepend_escape = [&]() {
-      if (!escape && !footprint_escape) {return;}
-      std::vector<Point> points;
-      Point previous = original_start;
-      // Sample each leg separately to retain every bend in the connector.
-      const auto append_leg = [&](Point end) {
-          const double length = distance(previous, end);
-          const double segments = std::max(1.0, std::ceil(length / o.straightening.output_spacing));
-          if (segments >=
-            static_cast<double>(points.max_size() - result.points.size() - points.size()))
-          {
-            throw nav2_core::PlannerException("Start escape connector exceeds maximum path size");
-          }
-          const auto steps = static_cast<size_t>(segments);
-          for (size_t i = 0; i < steps; ++i) {
-            check();
-            const double t = static_cast<double>(i) / steps;
-            points.push_back({
-              previous.x + t * (end.x - previous.x),
-              previous.y + t * (end.y - previous.y)});
-          }
-          previous = end;
-        };
-      if (footprint_escape || escape->path_cells.empty()) {
-        append_leg(start);
-      } else {
-        for (const auto cell : escape->path_cells) {
-          const auto end = center(cell);
-          if (end.x != previous.x || end.y != previous.y) {append_leg(end);}
-        }
-      }
-      if (footprint_escape) {result.footprint_escape_poses = points.size() + 1;}
-      points.insert(points.end(), result.points.begin(), result.points.end());
-      result.points = std::move(points);
+      prependStartEscape(result, original_start, escape, footprint_escape.has_value(),
+        o.straightening.output_spacing, center, check);
     };
   const size_t count = size_t(w) * h;
   // Bound retained storage when switching between large and small maps.
@@ -322,8 +364,12 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     result.raw_points = 1;
     PathProcessor safety(map, footprint, safety_options, guarded_cancel);
     if (!safety.validPath(result.points, start_yaw, result.final_yaw)) {
-      throw nav2_core::NoValidPathCouldBeFound(
-              "In-place goal orientation is infeasible: " + safety.lastFailure());
+      if (o.strict_footprint_validation) {
+        throw nav2_core::NoValidPathCouldBeFound(
+                "In-place goal orientation is infeasible: " + safety.lastFailure());
+      }
+      result.used_fallback = true;
+      result.fallback_reason = safety.lastFailure();
     }
     prepend_escape();
     check();
@@ -344,7 +390,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   const double eps_cells = kEpsilon / res;
   const double total_weight = o.cost_travel_multiplier + o.voronoi_weight + o.clearance_weight;
   // Leave room for rounding in the distance products and for adding two A* penalties.
-  const double max_distance_cells = double(w) + h + 2.0;
+  const double max_distance_cells = static_cast<double>(w) + h + 2.0;
   const double max_cell_reciprocal = float_max / (2.0 * max_distance_cells);
   const bool use_float_penalty = f_res > 0.0f && fits_float(eps_cells) &&
     fits_float(inv_influence_cells) && fits_float(inv_preferred_cells) &&
@@ -391,7 +437,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       const double clearance = field_.clearanceUnchecked(i);
       // A tiny input distance can overflow its reciprocal.
       const double e = std::max(0.0, 1.0 - (use_inv_influence ?
-        clearance * inv_influence : clearance / o.influence_distance));
+          clearance * inv_influence : clearance / o.influence_distance));
       const double envelope = e * e;
       double axis = 0.0;
       if (envelope > 0.0 && o.voronoi_weight > 0.0) {
@@ -402,7 +448,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         }
       }
       const double p = std::max(0.0, 1.0 - (use_inv_preferred ?
-        clearance * inv_preferred : clearance / o.preferred_clearance));
+          clearance * inv_preferred : clearance / o.preferred_clearance));
       const double proximity = p * p;
       const double normalized = cost == nav2_costmap_2d::NO_INFORMATION ? 1.0 : cost * inv_252;
       return o.cost_travel_multiplier * normalized +
@@ -419,7 +465,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
       const double scaled = use_guidance_scale ?
         penalty * guidance_scale : 252.0 * (penalty / total_weight);
       return static_cast<unsigned char>(
-        std::clamp(std::lround(scaled), 0L, static_cast<long>(safety_options.max_center_cost)));
+        std::clamp(static_cast<int>(std::lround(scaled)), 0, safety_options.max_center_cost));
     };
   {
     const Timer timer{result.guidance_ms};
@@ -427,7 +473,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     if (!cached || cached->allow_unknown != o.allow_unknown ||
       cached->straightening.max_center_cost != safety_options.max_center_cost ||
       cached->cost_travel_multiplier != o.cost_travel_multiplier ||
-      cached->voronoi_weight != o.voronoi_weight || cached->clearance_weight != o.clearance_weight ||
+      cached->voronoi_weight != o.voronoi_weight ||
+      cached->clearance_weight != o.clearance_weight ||
       cached->influence_distance != o.influence_distance ||
       cached->preferred_clearance != o.preferred_clearance ||
       !same_costs)
@@ -442,8 +489,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   const double cardinal_step = map.getResolution();
   const double diagonal_step = cardinal_step * std::sqrt(2.0);
   const auto estimate = [&](int x, int y) {
-      const int dx = std::abs(x - int(gx));
-      const int dy = std::abs(y - int(gy));
+      const int dx = std::abs(x - static_cast<int>(gx));
+      const int dy = std::abs(y - static_cast<int>(gy));
       return (std::max(dx, dy) - std::min(dx, dy)) * cardinal_step +
              std::min(dx, dy) * diagonal_step;
     };
@@ -453,8 +500,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
   const bool track_heading = !o.try_grid_path_first && o.turn_penalty > 0.0;
   // Sparse double records also handle scales outside the dense float range.
   bool sparse_records = track_heading ||
-    cardinal_step < std::numeric_limits<float>::min() ||
-    diagonal_step * (1.0 + total_weight) * o.max_iterations >
+    cardinal_step<std::numeric_limits<float>::min() ||
+      diagonal_step * (1.0 + total_weight) * o.max_iterations>
     std::numeric_limits<float>::max() / 2.0;
   const size_t stride = track_heading ? kDx.size() : 1;
   const size_t root = start_cell * stride;
@@ -474,7 +521,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     grid_parents.resize(count);
   }
   const auto recorded_cost = [&](size_t state) {
-      if (!sparse_records) {return double(grid_costs[state]);}
+      if (!sparse_records) {return static_cast<double>(grid_costs[state]);}
       const auto existing = sparse_costs.find(state);
       return existing == sparse_costs.end() ? kInfinity : existing->second.g;
     };
@@ -521,7 +568,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         const auto current = open.top();
         open.pop();
         const double queued_cost =
-          sparse_records ? current.g : double(static_cast<float>(current.g));
+          sparse_records ? current.g : static_cast<double>(static_cast<float>(current.g));
         if (queued_cost != recorded_cost(current.state)) {continue;}
         const size_t cell = current.state / stride;
         ++result.grid_expanded;
@@ -556,7 +603,9 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
         const double current_penalty = search_penalty(cell);
         for (size_t dir = 0; dir < kDx.size(); ++dir) {
           const int nx = x + kDx[dir], ny = y + kDy[dir];
-          if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {continue;}
+          if (nx < 0 || ny < 0 || nx >= static_cast<int>(w) || ny >= static_cast<int>(h)) {
+            continue;
+          }
           const size_t next = size_t(ny) * w + nx;
           if (next == start_cell || !can_cross(next)) {continue;}
           const size_t state = next * stride + (track_heading ? dir : 0);
@@ -566,7 +615,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           const double min_candidate = current.g +
             step * (1.0 + current_penalty * 0.5 * penalty_scale);
           const double min_stored =
-            sparse_records ? min_candidate : double(static_cast<float>(min_candidate));
+            sparse_records ? min_candidate : static_cast<double>(static_cast<float>(min_candidate));
           if (min_stored >= recorded) {continue;}
           const double next_penalty = search_penalty(next);
           const double average_penalty = (current_penalty + next_penalty) * 0.5;
@@ -578,7 +627,7 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           // Compare at the stored precision. The queue carries the unrounded
           // cost so long routes do not accumulate float rounding at every step.
           const double stored_cost =
-            sparse_records ? candidate : double(static_cast<float>(candidate));
+            sparse_records ? candidate : static_cast<double>(static_cast<float>(candidate));
           if (stored_cost < recorded) {
             enqueue(state, candidate, current.state, estimate(nx, ny));
           }
@@ -599,7 +648,8 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
     if (terminal != missing || best != missing) {
       result.used_inscribed_fallback = true;
       safety_options.max_center_cost = std::max(
-        safety_options.max_center_cost, int(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE));
+        safety_options.max_center_cost,
+          static_cast<int>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE));
     }
   }
   result.grid_search_ms = elapsedMs(search_started);
@@ -695,18 +745,25 @@ Result Planner::plan(const nav2_costmap_2d::Costmap2D & map,
           safety, raw, start_yaw, safety_options.max_shortcut_length, final_yaw);
       }
       if (result.points.empty()) {
-        throw nav2_core::NoValidPathCouldBeFound(
-                std::string(footprint_escape ?
-                "Route after start footprint escape failed swept-footprint validation: " :
-                "Inscribed fallback failed swept-footprint validation: ") + raw_failure);
+        result.fallback_reason = std::string(footprint_escape ?
+          "Route after start footprint escape failed swept-footprint validation: " :
+          "Inscribed fallback failed swept-footprint validation: ") + raw_failure;
+        if (o.strict_footprint_validation) {
+          throw nav2_core::NoValidPathCouldBeFound(result.fallback_reason);
+        }
+      } else {
+        result.final_yaw = final_yaw(result.points);
+        result.fallback_reason.clear();
       }
-      result.final_yaw = final_yaw(result.points);
-      result.fallback_reason.clear();
     }
   }
   if (result.points.empty()) {
     result.points = std::move(raw);
     result.used_fallback = true;
+    if (!footprint_escape_failure.empty()) {
+      if (!result.fallback_reason.empty()) {footprint_escape_failure += "; ";}
+      result.fallback_reason = footprint_escape_failure + result.fallback_reason;
+    }
   }
   result.postprocess_ms = elapsedMs(post_started);
   prepend_escape();

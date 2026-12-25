@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -64,7 +77,9 @@ TEST_F(StartEscapeTest, RejectsLethalStart)
 TEST_F(StartEscapeTest, UsesNearestVisibleCellAndPrependsStraightConnector)
 {
   map.setCost(12, 15, FREE_SPACE);
-  for (unsigned int y = 20; y <= 24; ++y) {map.setCost(15, y, FREE_SPACE);}
+  for (unsigned int y = 20; y <= 24; ++y) {
+    map.setCost(15, y, FREE_SPACE);
+                                                                          }
   const auto nearest = plan(center(map, 12, 15));
   ASSERT_TRUE(nearest.escaped_start);
   EXPECT_DOUBLE_EQ(nearest.escaped_start->x, center(map, 12, 15).x);
@@ -117,7 +132,9 @@ TEST_F(StartEscapeTest, PrependsResampledEscapeAroundLethalCorner)
   map.setCost(15, 15, INSCRIBED_INFLATED_OBSTACLE);
   map.setCost(15, 16, INSCRIBED_INFLATED_OBSTACLE);
   map.setCost(16, 16, INSCRIBED_INFLATED_OBSTACLE);
-  for (unsigned int x = 17; x <= 19; ++x) {map.setCost(x, 16, FREE_SPACE);}
+  for (unsigned int x = 17; x <= 19; ++x) {
+    map.setCost(x, 16, FREE_SPACE);
+                                                                          }
   const Point escaped = center(map, 17, 16);
   const Point goal = center(map, 19, 16);
   options.start_escape.max_radius = 0.12;
@@ -245,7 +262,7 @@ TEST_F(StartEscapeTest, UnknownPolicyAppliesToStartAndConnector)
 TEST_F(StartEscapeTest, ValidatesRadius)
 {
   for (double radius : {-0.1, std::numeric_limits<double>::infinity(),
-    std::numeric_limits<double>::quiet_NaN()})
+      std::numeric_limits<double>::quiet_NaN()})
   {
     options.start_escape.max_radius = radius;
     EXPECT_THROW(options.validate(), std::invalid_argument);

@@ -35,6 +35,11 @@ ament_export_dependencies(rclcpp rclcpp_lifecycle nav2_core nav2_costmap_2d
   nav_msgs geometry_msgs pluginlib tf2_ros)
 
 if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  set(AMENT_LINT_AUTO_EXCLUDE ament_cmake_cppcheck)
+  ament_lint_auto_find_test_dependencies()
+  ament_cppcheck(LIBRARIES googletest INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/include")
+
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_path_processor test/test_path_processor.cpp)
   target_link_libraries(test_path_processor voronoi_core)
@@ -45,10 +50,11 @@ if(BUILD_TESTING)
   ament_add_gtest(test_start_escape test/test_start_escape.cpp)
   target_link_libraries(test_start_escape voronoi_core)
   ament_target_dependencies(test_start_escape nav2_core nav2_costmap_2d geometry_msgs)
-  ament_add_gtest(test_plugin test/test_plugin.cpp)
+  ament_add_gtest(test_plugin test/test_plugin.cpp
+    ENV "ROS_DOMAIN_ID=197" "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST"
+    APPEND_ENV "AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}")
   target_link_libraries(test_plugin voronoi_global_planner)
   ament_target_dependencies(test_plugin rclcpp rclcpp_lifecycle nav2_core nav2_costmap_2d
     nav_msgs geometry_msgs pluginlib tf2_ros)
-  set_tests_properties(test_plugin PROPERTIES ENVIRONMENT "ROS_DOMAIN_ID=197;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
 endif()
 ament_package()

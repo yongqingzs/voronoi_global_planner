@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -30,7 +43,8 @@ Options options()
   o.straightening.max_shortcut_time = 0.5;
   return o;
 }
-void expectSafe(const Costmap2D & map, const std::vector<geometry_msgs::msg::Point> & footprint,
+void expectSafe(
+  const Costmap2D & map, const std::vector<geometry_msgs::msg::Point> & footprint,
   const Options & o, const voronoi_global_planner::Result & result, double start_yaw = 0)
 {
   auto s = o.straightening; s.allow_unknown = o.allow_unknown;
@@ -66,7 +80,7 @@ TEST(VoronoiField, ExactDistancesMatchBruteForceAndSkeletonCentersCorridor)
   for (int y = -1; y <= 19; ++y) {
     for (int x = -1; x <= 31; ++x) {
       if (x == -1 || y == -1 || x == 31 || y == 19 || random() % 17 == 0) {
-        sites.push_back({double(x), double(y)});
+        sites.push_back({static_cast<double>(x), static_cast<double>(y)});
         if (x >= 0 && y >= 0 && x < 31 && y < 19) {map.setCost(x, y, 254);}
       }
     }
@@ -76,14 +90,18 @@ TEST(VoronoiField, ExactDistancesMatchBruteForceAndSkeletonCentersCorridor)
   for (int y = 0; y < 19; ++y) {
     for (int x = 0; x < 31; ++x) {
       double expected = std::numeric_limits<double>::infinity();
-      for (const auto & p : sites) {expected = std::min(expected, std::hypot(x - p.x, y - p.y));}
+      for (const auto & p : sites) {
+        expected = std::min(expected, std::hypot(x - p.x, y - p.y));
+      }
       const double actual = field.obstacleDistance(y * 31 + x);
       EXPECT_LE(actual, expected * 0.1);
       EXPECT_NEAR(actual, expected * 0.1, expected * 0.1 * std::numeric_limits<float>::epsilon());
     }
   }
   Costmap2D corridor(100, 21, 0.1, 0, 0);
-  for (unsigned x = 0; x < 100; ++x) {corridor.setCost(x, 0, 254); corridor.setCost(x, 20, 254);}
+  for (unsigned x = 0; x < 100; ++x) {
+    corridor.setCost(x, 0, 254); corridor.setCost(x, 20, 254);
+                                                                                                }
   field.update(corridor, false);
   EXPECT_EQ(field.skeleton()[10 * 100 + 50], 1u);
   EXPECT_EQ(field.skeleton()[3 * 100 + 50], 0u);
@@ -115,7 +133,7 @@ TEST(VoronoiField, CancellationDoesNotCommitPartialCache)
   field.update(map, false); map.setCost(30, 30, 254);
   int calls = 0;
   EXPECT_THROW(field.update(map, false, [&]() {
-    if (++calls == 100) {throw nav2_core::PlannerCancelled("test");}
+      if (++calls == 100) {throw nav2_core::PlannerCancelled("test");}
   }), nav2_core::PlannerCancelled);
   EXPECT_TRUE(field.update(map, false));
   EXPECT_DOUBLE_EQ(field.obstacleDistance(30 * 80 + 30), 0.0);
@@ -133,21 +151,28 @@ TEST(VoronoiPlanner, OpenMapStraightensAndPreservesExactEndpoints)
   EXPECT_DOUBLE_EQ(result.points.back().x, 4.13);
   EXPECT_DOUBLE_EQ(result.points.back().y, 0.17);
   EXPECT_DOUBLE_EQ(result.final_yaw, 0.4);
-  for (const auto & p : result.points) {EXPECT_NEAR(p.y, 0.17, 1e-8);}
+  for (const auto & p : result.points) {
+    EXPECT_NEAR(p.y, 0.17, 1e-8);
+                                                                     }
   expectSafe(map, rectangle(), o, result);
-  EXPECT_FALSE(planner.plan(map, rectangle(), {-0.43, 0.17}, 0, {4.13, 0.17}, 0.4, o).field_rebuilt);
+  EXPECT_FALSE(planner.plan(map, rectangle(), {-0.43, 0.17}, 0, {4.13, 0.17}, 0.4,
+    o).field_rebuilt);
 }
 
 TEST(VoronoiPlanner, DetoursAroundThinWallAndRespondsToObstacleChanges)
 {
   Costmap2D map(70, 50, 0.1, 0, 0);
-  for (unsigned y = 0; y < 32; ++y) {map.setCost(35, y, 254);}
+  for (unsigned y = 0; y < 32; ++y) {
+    map.setCost(35, y, 254);
+                                                             }
   Planner planner; auto o = options(); o.try_grid_path_first = false;
   const auto result = planner.plan(map, rectangle(), {1.05, 2.05}, 0, {5.55, 2.05}, 0, o);
   expectSafe(map, rectangle(), o, result);
   EXPECT_GT(std::max_element(result.points.begin(), result.points.end(),
     [](Point a, Point b) {return a.y < b.y;})->y, 3.2);
-  for (unsigned y = 32; y < 50; ++y) {map.setCost(35, y, 254);}
+  for (unsigned y = 32; y < 50; ++y) {
+    map.setCost(35, y, 254);
+                                                              }
   EXPECT_THROW(planner.plan(map, rectangle(), {1.05, 2.05}, 0, {5.55, 2.05}, 0, o),
     nav2_core::NoValidPathCouldBeFound);
 }
@@ -155,7 +180,9 @@ TEST(VoronoiPlanner, DetoursAroundThinWallAndRespondsToObstacleChanges)
 TEST(VoronoiPlanner, VoronoiPreferenceSurvivesStraighteningWithoutInflation)
 {
   Costmap2D map(90, 31, 0.1, 0, 0);
-  for (unsigned x = 0; x < 90; ++x) {map.setCost(x, 0, 254); map.setCost(x, 30, 254);}
+  for (unsigned x = 0; x < 90; ++x) {
+    map.setCost(x, 0, 254); map.setCost(x, 30, 254);
+                                                                                     }
   Planner planner; auto o = options();
   o.voronoi_weight = 20; o.clearance_weight = 4; o.influence_distance = 3.0;
   const auto result = planner.plan(map, rectangle(), {1.05, 0.55}, 0, {7.55, 0.55}, 0, o);
@@ -172,7 +199,11 @@ TEST(VoronoiPlanner, LongRectanglePassesNarrowCorridorWithoutCircumscribedCircle
 {
   Costmap2D map(70, 30, 0.1, 0, 0);
   for (unsigned x = 0; x < 70; ++x) {
-    for (unsigned y = 0; y < 30; ++y) {if (y < 11 || y > 18) {map.setCost(x, y, 254);}}
+    for (unsigned y = 0; y < 30; ++y) {
+      if (y < 11 || y > 18) {
+        map.setCost(x, y, 254);
+      }
+    }
   }
   Planner planner; auto o = options();
   const auto footprint = rectangle(0.5, 0.235);
@@ -180,13 +211,22 @@ TEST(VoronoiPlanner, LongRectanglePassesNarrowCorridorWithoutCircumscribedCircle
   expectSafe(map, footprint, o, result);
   const double requested_yaw = 1.57079632679;
   const auto fallback = planner.plan(map, footprint, {1.05, 1.45}, 0,
-    {5.55, 1.45}, requested_yaw, o);
+      {5.55, 1.45}, requested_yaw, o);
   expectRawFallback(fallback, {1.05, 1.45}, {5.55, 1.45});
   EXPECT_DOUBLE_EQ(fallback.final_yaw, requested_yaw);
+  const auto rotation = planner.plan(
+    map, footprint, {1.05, 1.45}, 0, {1.05, 1.45}, requested_yaw, o);
+  EXPECT_TRUE(rotation.used_fallback);
+  EXPECT_FALSE(rotation.fallback_reason.empty());
+  EXPECT_EQ(rotation.points.size(), 1u);
+  EXPECT_DOUBLE_EQ(rotation.final_yaw, requested_yaw);
+  auto strict = o;
+  strict.strict_footprint_validation = true;
   EXPECT_THROW(planner.plan(map, footprint, {1.05, 1.45}, 0,
-    {1.05, 1.45}, requested_yaw, o), nav2_core::NoValidPathCouldBeFound);
+    {1.05, 1.45}, requested_yaw, strict), nav2_core::NoValidPathCouldBeFound);
   o.use_final_approach_orientation = true;
-  const auto approach = planner.plan(map, footprint, {1.05, 1.45}, 0, {5.55, 1.45}, 1.57079632679, o);
+  const auto approach = planner.plan(map, footprint, {1.05, 1.45}, 0, {5.55, 1.45}, 1.57079632679,
+    o);
   EXPECT_NEAR(approach.final_yaw, 0, 1e-7);
   expectSafe(map, footprint, o, approach);
 }
@@ -248,7 +288,9 @@ TEST(VoronoiPlanner, InscribedFallbackCrossesPinchedDoorway)
     voronoi_global_planner::PathProcessor safety(map, footprint, safety_options);
     EXPECT_TRUE(safety.validPath(result.points, 0, result.final_yaw)) << safety.lastFailure();
 
-    EXPECT_THROW(planner.plan(map, rectangle(0.45, 0.40), start, 0, goal, 0, o),
+    auto strict = o;
+    strict.strict_footprint_validation = true;
+    EXPECT_THROW(planner.plan(map, rectangle(0.45, 0.40), start, 0, goal, 0, strict),
       nav2_core::NoValidPathCouldBeFound);
     o.allow_inscribed_fallback = false;
     EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
@@ -259,7 +301,9 @@ TEST(VoronoiPlanner, InscribedFallbackCrossesPinchedDoorway)
 TEST(VoronoiPlanner, UnknownWallPolicyAppliesToFullFootprint)
 {
   Costmap2D map(55, 30, 0.1, 0, 0);
-  for (unsigned y = 0; y < 30; ++y) {map.setCost(25, y, 255);}
+  for (unsigned y = 0; y < 30; ++y) {
+    map.setCost(25, y, 255);
+                                                             }
   Planner planner; auto o = options();
   EXPECT_THROW(planner.plan(map, rectangle(), {1.05, 1.55}, 0, {4.05, 1.55}, 0, o),
     nav2_core::NoValidPathCouldBeFound);
@@ -309,7 +353,8 @@ TEST(VoronoiPlanner, PlansFromNearWallWithSamplingMarginOrFootprintOverlap)
     map.setCost(x, 20, 254);
   }
   const auto footprint = rectangle(0.495, 0.245);
-  const auto o = options();
+  auto o = options();
+  o.strict_footprint_validation = true;
   const double yaw = -0.35;
   const Point start{1.05, 1.995 - 0.495 * std::abs(std::sin(yaw)) - 0.245 * std::cos(yaw)};
   const Point goal{5.05, 1.25};
@@ -357,6 +402,7 @@ TEST(VoronoiPlanner, EscapesAngledStartFootprintAtActualYaw)
   constexpr double goal_yaw = M_PI;
   const auto footprint = rectangle(0.5, 0.25);
   auto o = options();
+  o.strict_footprint_validation = true;
   voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
   ASSERT_TRUE(safety.footprintOverlapsObstacle(start, start_yaw));
   ASSERT_TRUE(safety.validPose(start, goal_yaw));
@@ -376,7 +422,6 @@ TEST(VoronoiPlanner, EscapesAngledStartFootprintAtActualYaw)
     for (size_t i = 1; i < result.footprint_escape_poses; ++i) {
       const auto p = result.points[i];
       const double dx = p.x - start.x, dy = p.y - start.y;
-      EXPECT_NEAR(dx * std::sin(start_yaw) - dy * std::cos(start_yaw), 0.0, 1e-10);
       EXPECT_LE(std::hypot(dx, dy), o.start_escape.max_radius);
     }
     const auto handoff = result.points.begin() + result.footprint_escape_poses - 1;
@@ -387,6 +432,78 @@ TEST(VoronoiPlanner, EscapesAngledStartFootprintAtActualYaw)
   }
 }
 
+TEST(VoronoiPlanner, OmnidirectionalFootprintEscapeMovesLaterallyFromParallelWall)
+{
+  Costmap2D map(80, 40, 0.1, 0, 0);
+  for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+    map.setCost(x, 7, 254);
+                                                                                   }
+  const Point start{1.05, 0.65};
+  const Point goal{5.05, 0.65};
+  Planner planner;
+  auto o = options();
+  o.start_escape.max_radius = 0.10;
+  const auto footprint = rectangle(0.12, 0.08);
+  const auto result = planner.plan(map, footprint, start, 0, goal, 0, o);
+  ASSERT_TRUE(result.escaped_start);
+  EXPECT_DOUBLE_EQ(result.escaped_start->x, start.x);
+  EXPECT_LT(result.escaped_start->y, start.y);
+  EXPECT_LE(start.y - result.escaped_start->y, o.start_escape.max_radius);
+  EXPECT_GT(result.footprint_escape_poses, 1u);
+  voronoi_global_planner::PathProcessor safety(map, footprint, o.straightening);
+  EXPECT_TRUE(safety.validPose(*result.escaped_start, 0));
+  EXPECT_DOUBLE_EQ(result.points.front().x, start.x);
+  EXPECT_DOUBLE_EQ(result.points.front().y, start.y);
+  EXPECT_DOUBLE_EQ(result.points.back().x, goal.x);
+  EXPECT_DOUBLE_EQ(result.points.back().y, goal.y);
+}
+
+TEST(VoronoiPlanner, RelaxedFootprintFallbackReturnsRawTopologyAndStrictRejects)
+{
+  Costmap2D map(80, 40, 0.1, 0, 0);
+  for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+    map.setCost(x, 7, 254);
+                                                                                   }
+  const Point start{1.05, 0.65};
+  const Point goal{5.05, 0.65};
+  const auto footprint = rectangle(0.12, 0.08);
+  Planner planner;
+  auto relaxed = options();
+  const auto expect_fallback = [&]() {
+      const auto fallback = planner.plan(map, footprint, start, 0, goal, 0, relaxed);
+      expectRawFallback(fallback, start, goal);
+      EXPECT_FALSE(fallback.escaped_start);
+      EXPECT_NE(fallback.fallback_reason.find("Start footprint blocked"), std::string::npos);
+      for (size_t i = 0; i < fallback.points.size(); ++i) {
+        const auto point = fallback.points[i];
+        unsigned int x, y;
+        ASSERT_TRUE(map.worldToMap(point.x, point.y, x, y));
+        EXPECT_LT(map.getCost(x, y), 253);
+        if (i > 0) {
+          const auto previous = fallback.points[i - 1];
+          EXPECT_LE(std::hypot(point.x - previous.x, point.y - previous.y),
+            std::sqrt(2.0) * map.getResolution() + 1e-8);
+        }
+      }
+      auto strict = relaxed;
+      strict.strict_footprint_validation = true;
+      EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, strict),
+        nav2_core::StartOccupied);
+    };
+  for (double radius : {0.01, 0.0}) {
+    relaxed.start_escape.max_radius = radius;
+    expect_fallback();
+  }
+  relaxed.start_escape.max_radius = 0.4;
+  relaxed.start_escape.enabled = false;
+  expect_fallback();
+  relaxed.start_escape.enabled = true;
+  for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+    map.setCost(x, 7, 255);
+                                                                                   }
+  expect_fallback();
+}
+
 TEST(VoronoiPlanner, RejectsFootprintEscapeThatWouldHitNewCells)
 {
   Costmap2D map(100, 80, 0.05, 0, 0);
@@ -394,10 +511,12 @@ TEST(VoronoiPlanner, RejectsFootprintEscapeThatWouldHitNewCells)
   const Point goal{3.025, start.y};
   const auto footprint = rectangle(0.3, 0.1);
   auto o = options();
-  map.setCost(20, 18, 254);
-  map.setCost(13, 18, 254);
-  map.setCost(27, 18, 254);
+  for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+    map.setCost(x, 18, 254);
+    map.setCost(x, 23, 254);
+  }
   Planner planner;
+  o.strict_footprint_validation = true;
   const auto expect_blocked = [&]() {
       try {
         planner.plan(map, footprint, start, 0, goal, 0, o);
@@ -408,16 +527,6 @@ TEST(VoronoiPlanner, RejectsFootprintEscapeThatWouldHitNewCells)
     };
   expect_blocked();
   EXPECT_EQ(planner.field().revision(), 0u);
-  map.setCost(13, 18, 0);
-  map.setCost(27, 18, 0);
-  o.start_escape.max_radius = 0.2;
-  expect_blocked();
-  o.start_escape.enabled = false;
-  expect_blocked();
-  o.start_escape.enabled = true;
-  o.start_escape.max_radius = 0.4;
-  map.setCost(20, 18, 255);
-  expect_blocked();
 }
 
 TEST(VoronoiPlanner, RejectsContinuationIntoLethalCellsClearedByEscape)
@@ -426,9 +535,19 @@ TEST(VoronoiPlanner, RejectsContinuationIntoLethalCellsClearedByEscape)
   map.setCost(20, 18, 254);
   const Point start{1.025, 1.025};
   const auto footprint = rectangle(0.3, 0.1);
-  const auto o = options();
+  auto o = options();
   Planner planner;
   ASSERT_TRUE(planner.plan(map, footprint, start, 0, {3.025, start.y}, 0, o).escaped_start);
+  const auto fallback = planner.plan(map, footprint, start, 0, start, 0, o);
+  ASSERT_TRUE(fallback.escaped_start);
+  ASSERT_TRUE(fallback.used_fallback);
+  EXPECT_NE(fallback.fallback_reason.find("failed swept-footprint validation"), std::string::npos);
+  ASSERT_GT(fallback.points.size(), fallback.footprint_escape_poses);
+  EXPECT_DOUBLE_EQ(fallback.points.front().x, start.x);
+  EXPECT_DOUBLE_EQ(fallback.points.front().y, start.y);
+  EXPECT_DOUBLE_EQ(fallback.points.back().x, start.x);
+  EXPECT_DOUBLE_EQ(fallback.points.back().y, start.y);
+  o.strict_footprint_validation = true;
   EXPECT_THROW(planner.plan(map, footprint, start, 0, start, 0, o),
     nav2_core::NoValidPathCouldBeFound);
 }
@@ -538,12 +657,15 @@ TEST(VoronoiPlanner, GoalEscapeRejectsLethalGoalAndBlockedConnectors)
   using nav2_costmap_2d::LETHAL_OBSTACLE;
   using nav2_costmap_2d::NO_INFORMATION;
   Costmap2D map(40, 30, 0.05, 0, 0, INSCRIBED_INFLATED_OBSTACLE);
-  for (unsigned int x = 10; x <= 25; ++x) {map.setCost(x, 15, 0);}
+  for (unsigned int x = 10; x <= 25; ++x) {
+    map.setCost(x, 15, 0);
+                                                                 }
   const Point start{0.525, 0.775}, goal{1.525, 0.775};
   const auto footprint = rectangle(0.01, 0.01);
   Planner planner;
   auto o = options();
   o.tolerance = 0.1;
+  o.strict_footprint_validation = true;
   for (auto blocked : {LETHAL_OBSTACLE, NO_INFORMATION}) {
     map.setCost(30, 15, blocked);
     EXPECT_THROW(planner.plan(map, footprint, start, 0, goal, 0, o),
@@ -566,7 +688,7 @@ TEST(VoronoiPlanner, ValidatesGoalEscapeRadius)
 {
   auto o = options();
   for (double radius : {-0.1, std::numeric_limits<double>::infinity(),
-    std::numeric_limits<double>::quiet_NaN()})
+      std::numeric_limits<double>::quiet_NaN()})
   {
     o.goal_escape.max_radius = radius;
     EXPECT_THROW(o.validate(), std::invalid_argument);
@@ -577,7 +699,9 @@ TEST(VoronoiPlanner, HighCostRegionAndAlternateTopologyRemainAvailable)
 {
   Costmap2D map(80, 55, 0.1, 0, 0);
   for (unsigned y = 16; y < 36; ++y) {
-    for (unsigned x = 30; x < 50; ++x) {map.setCost(x, y, 240);}
+    for (unsigned x = 30; x < 50; ++x) {
+      map.setCost(x, y, 240);
+    }
   }
   Planner planner; auto o = options();
   o.cost_travel_multiplier = 10;
@@ -600,8 +724,12 @@ TEST(VoronoiPlanner, HighCostRegionAndAlternateTopologyRemainAvailable)
   voronoi_global_planner::PathProcessor safety(map, rectangle(), o.straightening);
   EXPECT_TRUE(safety.validPath(result.points, 0, result.final_yaw)) << safety.lastFailure();
   bool below = false;
-  for (const auto & p : result.points) {below = below || (p.x > 3 && p.x < 5 && p.y < 1.6);}
-  for (unsigned y = below ? 0 : 36; y < (below ? 16u : 55u); ++y) {map.setCost(40, y, 254);}
+  for (const auto & p : result.points) {
+    below = below || (p.x > 3 && p.x < 5 && p.y < 1.6);
+                                                                                           }
+  for (unsigned y = below ? 0 : 36; y < (below ? 16u : 55u); ++y) {
+    map.setCost(40, y, 254);
+                                                                                           }
   const auto rerouted = planner.plan(map, rectangle(), {1.05, 2.55}, 0, {6.55, 2.55}, 0, o);
   ASSERT_FALSE(rerouted.used_fallback) << rerouted.fallback_reason;
   expectSafe(map, rectangle(), o, rerouted);

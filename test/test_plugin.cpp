@@ -1,4 +1,17 @@
-// Copyright 2026 Jazzy. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Jazzy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <algorithm>
 #include <memory>
 #include "gtest/gtest.h"
@@ -24,11 +37,12 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
       [](const std::vector<rclcpp::Parameter> & parameters) {
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = std::none_of(parameters.begin(), parameters.end(), [](const auto & p) {
-            return p.get_name() == "veto_test_parameter";
+          return p.get_name() == "veto_test_parameter";
           });
         return result;
       });
-    pluginlib::ClassLoader<nav2_core::GlobalPlanner> loader("nav2_core", "nav2_core::GlobalPlanner");
+    pluginlib::ClassLoader<nav2_core::GlobalPlanner> loader("nav2_core",
+      "nav2_core::GlobalPlanner");
     auto plugin = loader.createSharedInstance("voronoi_global_planner::VoronoiPlanner");
     plugin->configure(node, "GridBased", nullptr, map_ros); plugin->activate();
     geometry_msgs::msg::PoseStamped start, goal;
@@ -43,10 +57,14 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
     EXPECT_NE(path.poses[0].pose.position, path.poses[1].pose.position);
     const std::string clearance = "GridBased.straightening.min_clearance";
     EXPECT_FALSE(node->set_parameters_atomically(
-      {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("veto_test_parameter", true)}).successful);
-    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.voronoi_weight", -1.0)).successful);
-    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.allow_unknown", true)).successful);
+        {rclcpp::Parameter(clearance, 2.0),
+          rclcpp::Parameter("veto_test_parameter", true)}).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.voronoi_weight",
+      -1.0)).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("GridBased.allow_unknown",
+      true)).successful);
     EXPECT_TRUE(node->get_parameter("GridBased.start_escape.enabled").as_bool());
+    EXPECT_FALSE(node->get_parameter("GridBased.strict_footprint_validation").as_bool());
     EXPECT_DOUBLE_EQ(node->get_parameter("GridBased.start_escape.max_radius").as_double(), 0.4);
     EXPECT_FALSE(node->set_parameter(
       rclcpp::Parameter("GridBased.start_escape.enabled", false)).successful);
@@ -54,8 +72,8 @@ TEST(VoronoiPlugin, LifecycleFramesCancellationAndMapResize)
       rclcpp::Parameter("GridBased.start_escape.max_radius", 0.0)).successful);
     EXPECT_FALSE(plugin->createPlan(start, goal, {}).poses.empty());
     ASSERT_TRUE(node->set_parameters_atomically(
-      {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("GridBased.voronoi_weight", 5.0),
-        rclcpp::Parameter("GridBased.clearance_weight", 3.0)}).successful);
+        {rclcpp::Parameter(clearance, 2.0), rclcpp::Parameter("GridBased.voronoi_weight", 5.0),
+          rclcpp::Parameter("GridBased.clearance_weight", 3.0)}).successful);
     const auto clearance_fallback = plugin->createPlan(start, goal, {});
     ASSERT_EQ(clearance_fallback.poses.size(), 41u);
     EXPECT_DOUBLE_EQ(clearance_fallback.poses.front().pose.position.x, start.pose.position.x);
